@@ -865,14 +865,21 @@ __device__ void validate_compact_row(
   __syncthreads();
 }
 
+__device__ void validate_compact_rows(
+    const TokenProbability* target, const TokenProbability* draft,
+    unsigned depth, unsigned size, unsigned vocabulary, Status* status,
+    unsigned row) {
+  __shared__ CompactReduce::TempStorage storage;
+  const std::size_t offset = std::size_t(row) * size;
+  validate_compact_row(target + offset, size, vocabulary, status, storage);
+  if (row < depth)
+    validate_compact_row(draft + offset, size, vocabulary, status, storage);
+}
+
 __global__ void validate_compact_rows_kernel(
     const TokenProbability* target, const TokenProbability* draft,
     unsigned depth, unsigned size, unsigned vocabulary, Status* status) {
-  __shared__ CompactReduce::TempStorage storage;
-  const std::size_t offset = std::size_t(blockIdx.x) * size;
-  validate_compact_row(target + offset, size, vocabulary, status, storage);
-  if (blockIdx.x < depth)
-    validate_compact_row(draft + offset, size, vocabulary, status, storage);
+  validate_compact_rows(target, draft, depth, size, vocabulary, status, blockIdx.x);
 }
 
 __device__ void draw_compact(
@@ -922,7 +929,7 @@ __device__ void draw_compact(
   __syncthreads();
 }
 
-__global__ void sample_compact_kernel(
+__device__ void sample_compact_row(
     const TokenProbability* row, unsigned size, unsigned vocabulary,
     const float* uniform, std::uint32_t* output, Status* status) {
   __shared__ union {
@@ -940,7 +947,31 @@ __global__ void sample_compact_kernel(
                Status::invalid_distribution, storage.scan, selected);
 }
 
-__global__ void verify_compact_kernel(
+__global__ void sample_compact_kernel(
+    const TokenProbability* row, unsigned size, unsigned vocabulary,
+    const float* uniform, std::uint32_t* output, Status* status) {
+  sample_compact_row(row, size, vocabulary, uniform, output, status);
+}
+
+struct CompactSampleRow {
+  const TokenProbability* probs;
+  const float* uniform;
+  std::uint32_t* output;
+  Status* status;
+  unsigned size;
+};
+struct CompactSampleBatch { CompactSampleRow rows[kCompactBatchEntries]; };
+
+__global__ void sample_compact_batch_kernel(
+    const __grid_constant__ CompactSampleBatch batch, unsigned vocabulary) {
+  const auto& row = batch.rows[blockIdx.x];
+  sample_compact_row(row.probs, row.size, vocabulary, row.uniform, row.output,
+                     row.status);
+  // Later embedding lookups must never read UINT_MAX from a failed draw.
+  if (threadIdx.x == 0 && *row.status != Status::success) *row.output = 0;
+}
+
+__device__ void verify_compact_row(
     const TokenProbability* target, const TokenProbability* draft,
     const std::uint32_t* draft_ids, unsigned depth, unsigned size,
     unsigned vocabulary, const float* uniforms, const float* final_uniform,
@@ -983,6 +1014,46 @@ __global__ void verify_compact_kernel(
                bonus ? Status::invalid_distribution : Status::zero_residual_mass,
                storage, selected);
   if (threadIdx.x == 0 && *status == Status::success) result->output_count = row + 1;
+}
+
+__global__ void verify_compact_kernel(
+    const TokenProbability* target, const TokenProbability* draft,
+    const std::uint32_t* draft_ids, unsigned depth, unsigned size,
+    unsigned vocabulary, const float* uniforms, const float* final_uniform,
+    std::uint32_t* output, Result* result, Status* status) {
+  verify_compact_row(target, draft, draft_ids, depth, size, vocabulary,
+                     uniforms, final_uniform, output, result, status);
+}
+
+struct CompactVerificationRow {
+  const TokenProbability* target;
+  const TokenProbability* draft;
+  const std::uint32_t* draft_ids;
+  const float* uniforms;
+  const float* final_uniform;
+  std::uint32_t* output;
+  Result* result;
+  Status* status;
+  unsigned depth, size;
+};
+struct CompactVerificationBatch {
+  CompactVerificationRow rows[kCompactBatchEntries];
+};
+
+__global__ void validate_compact_batch_kernel(
+    const __grid_constant__ CompactVerificationBatch batch, unsigned vocabulary) {
+  const auto& row = batch.rows[blockIdx.y];
+  if (blockIdx.x > row.depth) return;
+  validate_compact_rows(row.target, row.draft, row.depth, row.size, vocabulary,
+                        row.status, blockIdx.x);
+}
+
+__global__ void verify_compact_batch_kernel(
+    const __grid_constant__ CompactVerificationBatch batch, unsigned vocabulary) {
+  const auto& row = batch.rows[blockIdx.x];
+  verify_compact_row(row.target, row.draft, row.draft_ids, row.depth, row.size,
+                     vocabulary, row.uniforms, row.final_uniform, row.output,
+                     row.result, row.status);
 }
 
 void check_compact_size(unsigned size, unsigned vocabulary) {
@@ -1126,7 +1197,7 @@ void verify_greedy_sequences(
                 input.result && input.status,
             "greedy verification pointers must be nonnull");
     require(input.draft_count <= kMaxDraftTokens,
-            "draft count exceeds 1279");
+            "draft count exceeds the verifier row limit");
     require(input.draft_count == 0 ||
                 (input.draft_ids && input.accept_uniforms),
             "nonempty greedy verification needs draft inputs");
@@ -1218,7 +1289,7 @@ void verify_sequence(const float* target_probs, const float* draft_probs,
                      std::uint32_t* output_ids, Result* result, void* scratch,
                      std::size_t scratch_size, Status* status,
                      cudaStream_t stream) {
-  require(draft_count <= kMaxDraftTokens, "draft count exceeds 1279");
+  require(draft_count <= kMaxDraftTokens, "draft count exceeds the verifier row limit");
   require(target_probs != nullptr && final_uniform != nullptr &&
               output_ids != nullptr && result != nullptr,
           "verification target inputs and outputs must be nonnull");
@@ -1398,6 +1469,50 @@ void verify_compact_sequence(
       target, draft, draft_ids, draft_count, row_size, vocabulary_size,
       accept_uniforms, final_uniform, output_ids, result, status);
   check_cuda(cudaGetLastError(), "verify compact MTP sequence");
+}
+
+void sample_compact_distributions(
+    const std::vector<CompactSampleInput>& inputs,
+    std::uint32_t vocabulary_size, cudaStream_t stream) {
+  for (std::size_t first = 0; first < inputs.size(); first += kCompactBatchEntries) {
+    const auto rows = unsigned(std::min<std::size_t>(kCompactBatchEntries, inputs.size() - first));
+    CompactSampleBatch batch{};
+    for (unsigned i = 0; i < rows; ++i) {
+      const auto& row = inputs[first + i];
+      check_compact_size(row.row_size, vocabulary_size);
+      require(row.probs && row.uniform && row.output_token && row.status,
+              "compact sample inputs and output must be nonnull");
+      batch.rows[i] = {row.probs, row.uniform, row.output_token, row.status, row.row_size};
+    }
+    sample_compact_batch_kernel<<<rows, kThreads, 0, stream>>>(batch, vocabulary_size);
+    check_cuda(cudaGetLastError(), "sample batched compact MTP distributions");
+  }
+}
+
+void verify_compact_sequences(
+    const std::vector<CompactVerificationInput>& inputs,
+    std::uint32_t vocabulary_size, cudaStream_t stream) {
+  for (std::size_t first = 0; first < inputs.size(); first += kCompactBatchEntries) {
+    const auto rows = unsigned(std::min<std::size_t>(kCompactBatchEntries, inputs.size() - first));
+    CompactVerificationBatch batch{};
+    unsigned max_depth = 0;
+    for (unsigned i = 0; i < rows; ++i) {
+      const auto& row = inputs[first + i];
+      check_compact_size(row.row_size, vocabulary_size);
+      require(row.draft_count <= kMaxDraftTokens && row.target && row.final_uniform &&
+                  row.output_ids && row.result && row.status &&
+                  (row.draft_count == 0 || (row.draft && row.draft_ids && row.accept_uniforms)),
+              "invalid compact verification inputs");
+      batch.rows[i] = {row.target, row.draft, row.draft_ids, row.accept_uniforms,
+          row.final_uniform, row.output_ids, row.result, row.status,
+          row.draft_count, row.row_size};
+      max_depth = std::max(max_depth, row.draft_count);
+    }
+    validate_compact_batch_kernel<<<dim3(max_depth + 1, rows), kThreads, 0, stream>>>(
+        batch, vocabulary_size);
+    verify_compact_batch_kernel<<<rows, kThreads, 0, stream>>>(batch, vocabulary_size);
+    check_cuda(cudaGetLastError(), "verify batched compact MTP sequences");
+  }
 }
 
 void summarize_compact_logprobs(

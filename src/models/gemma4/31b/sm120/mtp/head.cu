@@ -1,6 +1,7 @@
 #include "head.h"
 #include "cuda.cuh"
 #include "gewell/models/gemma4/31b/model.h"
+#include "gewell/mtp_target.h"
 #include <cublas_v2.h>
 #include "json.hpp"
 #include <algorithm>
@@ -156,7 +157,7 @@ struct Head::Impl {
     blocks = model.at("blocks"); heads = model.at("heads");
     const unsigned multiplier = model.at("ff_multiplier");
     require(capacity && capacity <= 256 && width && width <= 1024 && hidden == gemma4_31b::kHiddenSize &&
-        depth && depth <= 1279 && blocks && blocks <= 32 && heads && width % heads == 0 &&
+        depth && depth <= mtp_target::kMaxDepth && blocks && blocks <= 32 && heads && width % heads == 0 &&
         multiplier && multiplier <= 8, "invalid model dimensions");
     ff = width * multiplier;
     const auto& names = model.at("layers");

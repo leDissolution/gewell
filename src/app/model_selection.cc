@@ -1,6 +1,9 @@
 #include "model_selection.h"
 #include "models/gemma4/serving_assets_detail.h"
 #include "gewell/models/gemma4/text_contract.h"
+#include "gewell/models/gemma4/26b_a4b/model.h"
+#include "gewell/models/gemma4/31b/sm120/execution_config.h"
+#include <algorithm>
 #include <array>
 #include <fstream>
 #include <stdexcept>
@@ -28,5 +31,12 @@ ModelKind serving_model(const std::string& directory) {
 }
 const text::TextContract& text_contract(ModelKind model) {
   return model == ModelKind::gemma4_26b_a4b ? gemma4::text_contract_26b_a4b() : gemma4::text_contract_31b();
+}
+void resolve_prefill_caps(ModelKind model, std::uint32_t& chunk_tokens, std::uint32_t& batch_tokens) {
+  const bool is_26b = model == ModelKind::gemma4_26b_a4b;
+  const auto chunk = is_26b ? gemma4_26b_a4b::kDefaultPrefillChunkTokens : gemma4_31b::sm120::kDefaultPrefillChunkTokens;
+  const auto batch = is_26b ? gemma4_26b_a4b::kDefaultPrefillBatchTokens : gemma4_31b::sm120::kDefaultPrefillBatchTokens;
+  if (!chunk_tokens) chunk_tokens = batch_tokens ? std::min(chunk, batch_tokens) : chunk;
+  if (!batch_tokens) batch_tokens = std::max(batch, chunk_tokens);
 }
 }

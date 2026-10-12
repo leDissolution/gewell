@@ -64,7 +64,7 @@ struct ProjectionWorkspace::Impl {
   bool fp4{};
   Impl(const std::vector<Projection>& weights,unsigned max_rows,nvfp4::ActivationPolicy p,cudaStream_t s)
       :capacity(max_rows),policy(p),stream(s) {
-    if (!capacity || capacity>4096 || (policy!=nvfp4::ActivationPolicy::always && policy!=nvfp4::ActivationPolicy::prefill))
+    if (!capacity || capacity>kMaxForwardRows || (policy!=nvfp4::ActivationPolicy::always && policy!=nvfp4::ActivationPolicy::prefill))
       throw std::invalid_argument("invalid26B projection capacity/policy");
     std::size_t scratch_bytes=0,padded_bytes=0,dequantized_bytes=0;
     for (const auto& w:weights) {

@@ -222,6 +222,7 @@ class BatchScheduler {
   std::vector<BatchRequest> requests;
   std::uint64_t submitted{}, completed{}, cancelled{}, outputs{}, shared_tokens{}, cancelled_outputs{};
   std::uint64_t inflight_joins{}, late_prefix_replay_tokens{}, decode_tokens{}, decode_batches{};
+  std::uint64_t fused_decode_batches{};
   std::uint64_t cached_tokens{}, prefill_tokens{}, prefix_cache_hits{}, prefix_checkpoints{};
   double prefix_restore_seconds{}, prefix_capture_seconds{}, dependency_wait_seconds{};
   std::uint64_t mtp_cycles{}, mtp_proposed{}, mtp_accepted{}, mtp_rejected_cycles{}, mtp_verifier_rows{};
@@ -280,7 +281,6 @@ class BatchScheduler {
   std::vector<std::size_t> active;
   std::vector<std::unique_ptr<BatchPrefixWork>> works;
   std::uint64_t next_work{};
-  bool prefer_prefill{};
   std::uint64_t prefill_since_decode{};
 
   std::chrono::steady_clock::time_point started{};

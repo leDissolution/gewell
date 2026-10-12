@@ -102,8 +102,12 @@ class Executor final {
 
   // Independent requests share each projection GEMM. Each cache remains
   // frozen at its own position; feedback may alias that request's hidden.
+  // Null logits/feedback leave the result in this executor's row (input order)
+  // until the next forward call.
   void forward_batch(const std::vector<Input>& inputs,
                      cudaStream_t stream = nullptr);
+  const BFloat16* logits(std::uint32_t row) const;
+  const BFloat16* feedback(std::uint32_t row) const;
 
  private:
   class Impl;

@@ -15,8 +15,13 @@ struct MtpStaging {
 };
 std::size_t mtp_staging_bytes(unsigned capacity_rows);
 void validate_mtp_staging(const MtpStaging& staging, unsigned source_rows);
-void stage_mtp_layer(const MtpStaging& staging, unsigned layer, unsigned rows,
-                     const __nv_bfloat16* key, const __nv_bfloat16* value,
+struct MtpStageInput {
+  MtpStaging staging{};
+  const __nv_bfloat16 *key{}, *value{};
+  unsigned rows{};
+};
+// Copies every segment's current layer K/V into its staging slot.
+void stage_mtp_layer(const std::vector<MtpStageInput>& inputs, unsigned layer,
                      cudaStream_t stream);
 struct MtpCommit {
   std::array<kv_cache::DeviceView, 30> cache{};

@@ -174,7 +174,7 @@ void primitive_commits(cudaStream_t stream) {
     keys.push_back(std::make_unique<D>(key.size()*2));values.push_back(std::make_unique<D>(value.size()*2));
     check_cuda(cudaMemcpyAsync(keys.back()->data(),key.data(),key.size()*2,cudaMemcpyHostToDevice,stream),"patterned K");
     check_cuda(cudaMemcpyAsync(values.back()->data(),value.data(),value.size()*2,cudaMemcpyHostToDevice,stream),"patterned V");
-    s::stage_mtp_layer(view,l,rows,static_cast<B*>(keys.back()->data()),static_cast<B*>(values.back()->data()),stream);
+    s::stage_mtp_layer({{view,static_cast<B*>(keys.back()->data()),static_cast<B*>(values.back()->data()),rows}},l,stream);
     check_cuda(cudaStreamSynchronize(stream),"pattern source uploaded");
   }
   for (auto format:{kv::Format::bf16,kv::Format::fp8}) {

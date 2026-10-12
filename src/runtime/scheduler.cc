@@ -558,6 +558,280 @@ bool BatchScheduler::step() {
       }
     }
     std::optional<std::size_t> blocked_request;
+    const auto collect_decode = [&](std::vector<std::size_t>& indices, std::vector<BatchDecodeInput>& inputs) {
+      for (const auto index : active) {
+        auto& request = requests[index];
+        if (request.phase == BatchPhase::cancelled ||
+            request.cursor != request.prompt->size() || request.outputs.empty() ||
+            !ready(request) || terminal(request)) continue;
+        inputs.push_back({request.execution,
+            static_cast<std::uint32_t>(request.prompt->size() + request.outputs.size() - 1),
+            request.outputs.back()});
+        indices.push_back(index);
+      }
+    };
+    const auto decode_depth = [&](std::size_t rows) {
+      const auto rows_per_request = limits.decode_width / rows;
+      return limits.decode_width
+          ? std::clamp<std::uint32_t>(rows_per_request ? rows_per_request - 1 : 0,
+                                      limits.mtp_min_depth, mtp_depth)
+          : mtp_depth;
+    };
+    // Depth-zero rounds still use the verifier when the head is enabled, so
+    // their committed layer states can choose a positive depth next round.
+    const auto speculates = [&](const std::vector<std::size_t>& indices, std::uint32_t depth) {
+      return !limits.mtp_head.path.empty() || (depth && std::any_of(indices.begin(), indices.end(),
+          [&](std::size_t i) { return !requests[i].ordinary_decode &&
+              requests[i].outputs.size() + 1 < requests[i].max_new_tokens; }));
+    };
+    const auto trace_decode = [&](const std::vector<std::size_t>& indices, bool speculate,
+                                  std::uint32_t depth, bool fused) {
+      if (!callbacks.trace) return;
+      nlohmann::json ids = nlohmann::json::array(), image_ids = nlohmann::json::array();
+      for (const auto i : indices) {
+        ids.push_back(requests[i].id);
+        if (!requests[i].image_spans.empty()) image_ids.push_back(requests[i].id);
+      }
+      log_event("decode", "\"requests\":" + ids.dump() + ",\"image_requests\":" + image_ids.dump() +
+          ",\"mtp\":" + (speculate ? "true" : "false") + "," + number("mtp_depth", depth) +
+          ",\"fused\":" + (fused ? "true" : "false"));
+    };
+    const auto finish_decode = [&](const std::vector<std::size_t>& indices, const std::vector<BatchDecodeInput>& inputs,
+        std::vector<MtpStatsSample>& stats, std::chrono::steady_clock::time_point wall, float milliseconds,
+        std::uint64_t outputs_before, bool fused) {
+      // A fused forward's GPU time is already counted once as prefill.
+      if (!fused) decode_gpu_seconds += milliseconds / 1000.0;
+      const auto elapsed = seconds_since(wall);
+      for (const auto index : indices) {
+        requests[index].decode_seconds += elapsed;
+        requests[index].decode_gpu_seconds += milliseconds / 1000.0;
+      }
+      for (const auto index : indices) {
+        auto& request = requests[index];
+        const auto cursor = cache.processed_tokens(request.execution);
+        const auto source = trigger_at(request, cursor);
+        if (source && request.phase != BatchPhase::cancelled) {
+          const auto tokens = processed_history(request);
+          const auto checkpoint = cache.try_capture(request.execution, tokens, request.terminal_hidden,
+              backend.context(), *source, !request.controls.named(), request.controls.priority, true, false,
+              request.image_spans);
+          remember_checkpoint(request, checkpoint);
+        }
+      }
+      decode_tokens += outputs - outputs_before;
+      ++decode_batches;
+      fused_decode_batches += fused;
+      ++occupancy[inputs.size()];
+      for (std::size_t row = 0; row < stats.size(); ++row) {
+        const auto& request = requests[indices[row]];
+        auto& sample = stats[row];
+        sample.batch_id = decode_batches;
+        sample.batch_size = inputs.size();
+        sample.output_begin = inputs[row].position - request.prompt->size() + 1;
+        sample.emitted = request.outputs.size() - sample.output_begin;
+        sample.wall_seconds = elapsed;
+        sample.gpu_seconds = milliseconds / 1000.0;
+        mtp_stats->observe(request, sample);
+      }
+      progressed = true;
+      if (decode_batches % 128 == 0)
+        console::event("batch_progress",
+            {{"completed", completed}, {"outputs", outputs},
+             {"active", active.size()}, {"decode_batches", decode_batches}},
+            limits.live ? std::string{} :
+                "Batch progress: " + console::number(completed) + " completed, " +
+                console::number(active.size()) + " active, " +
+                console::number(outputs) + " output tokens");
+    };
+    // Runs one speculative round, ending the open step. Nonempty `prefill`
+    // rides in its verifier forward; returns that prefill's completion.
+    const auto run_speculative = [&](const std::vector<std::size_t>& indices,
+        const std::vector<BatchDecodeInput>& inputs, std::uint32_t depth, std::vector<MtpStatsSample>& stats,
+        const std::vector<BatchPrefillInput>& prefill, const std::function<bool(std::size_t)>& continue_prefill) {
+      std::vector<std::uint32_t> depths(indices.size(), depth);
+      if (!limits.mtp_head.path.empty()) {
+        std::vector<MtpDepthInput> head_inputs;
+        for (std::size_t row = 0; row < indices.size(); ++row) {
+          const auto& request = requests[indices[row]];
+          auto maximum = request.ordinary_decode ? 0 : std::min<std::uint32_t>(mtp_depth,
+              request.max_new_tokens - request.outputs.size() - 1);
+          maximum = std::min(maximum, checkpoint_distance(request, inputs[row].position) - 1);
+          head_inputs.push_back({request.execution, inputs[row].position, inputs[row].token,
+              static_cast<std::uint32_t>(request.outputs.size()), request.terminal_hidden, request.sampling,
+              request.mtp_previous_accepted, request.mtp_previous_depth, request.mtp_accepted, request.mtp_proposed,
+              std::min(limits.mtp_min_depth, maximum), maximum});
+        }
+        const auto head_begin = std::chrono::steady_clock::now();
+        depths = backend.predict_mtp_depths(head_inputs);
+        mtp_head_seconds += seconds_since(head_begin);
+      }
+      std::vector<BatchMtpInput> proposals;
+      proposals.reserve(indices.size());
+      std::vector<MtpCaptureFeatures> captures(mtp_capture ? indices.size() : 0);
+      std::vector<MtpTargetProbes> next_probes(mtp_capture && mtp_capture->enabled() ? indices.size() : 0);
+      std::uint32_t verifier_rows = 0;
+      for (std::size_t row = 0; row < indices.size(); ++row) {
+        auto& request = requests[indices[row]];
+        BatchMtpInput proposal;
+        proposal.execution = request.execution;
+        proposal.pending_token = inputs[row].token;
+        proposal.target_hidden = request.terminal_hidden;
+        proposal.position = inputs[row].position;
+        proposal.depth = request.ordinary_decode ? 0 : std::min<std::uint32_t>(depths[row],
+            request.max_new_tokens - request.outputs.size() - 1);
+        proposal.depth = std::min(proposal.depth, checkpoint_distance(request, proposal.position) - 1);
+        if (request.mtp_capture_probes) {
+          // Pair probes from the preceding committed target row with this
+          // round, never with the round that produced those probes.
+          const auto& probes = *request.mtp_capture_probes;
+          if (proposal.depth && probes.position == proposal.position && probes.pending_token == proposal.pending_token) {
+            captures[row].probes = std::move(*request.mtp_capture_probes);
+            proposal.capture = &captures[row];
+          }
+          request.mtp_capture_probes.reset();
+        }
+        if (!next_probes.empty() && proposal.depth && mtp_capture->select(request.accepted_order, request.mtp_cycles)) {
+          next_probes[row].layers = mtp_capture->layers();
+          proposal.capture_next = &next_probes[row];
+        }
+        verifier_rows += proposal.depth + 1;
+        ++mtp_depth_occupancy[proposal.depth];
+        proposal.temperature = request.sampling.temperature;
+        proposal.top_p = request.sampling.top_p;
+        proposal.top_k = request.sampling.top_k;
+        proposal.return_probabilities = request.logprobs;
+        if (request.constraint)
+          proposal.constraint_mask = [state = request.constraint.get()](
+              const std::uint32_t* drafts, std::uint32_t depth, std::uint32_t* masks) {
+            state->block_masks(drafts, depth, masks);
+          };
+        proposal.uniforms.resize(2 * proposal.depth + 1);
+        for (auto& u : proposal.uniforms)
+          u = std::min(std::uniform_real_distribution<float>(0, 1)(request.rng),
+                       std::nextafter(1.0F, 0.0F));
+        proposals.push_back(std::move(proposal));
+      }
+      auto result = backend.run_batch_mtp(proposals, prefill, continue_prefill);
+      constraint_draft_downloads += result.constraint_draft_downloads;
+      constraint_mask_uploads += result.constraint_mask_uploads;
+      constraint_draft_bytes += result.constraint_draft_bytes;
+      constraint_mask_bytes += result.constraint_mask_bytes;
+      mtp_verifier_rows += verifier_rows;
+      ++verifier_occupancy[verifier_rows];
+      mtp_draft_gpu_seconds += result.draft_gpu_milliseconds / 1000.0;
+      mtp_verify_gpu_seconds += result.verify_gpu_milliseconds / 1000.0;
+      mtp_select_gpu_seconds += result.select_gpu_milliseconds / 1000.0;
+      std::vector<std::uint32_t> emitted(indices.size());
+      std::vector<BatchMtpCommit> commits;
+      commits.reserve(indices.size());
+      for (std::size_t row = 0; row < indices.size(); ++row) {
+        auto& request = requests[indices[row]];
+        const auto& selected = result.requests[row];
+        if (!stats.empty()) {
+          auto& sample = stats[row];
+          sample.speculative = true;
+          sample.depth = proposals[row].depth;
+          sample.failed = !selected.error.empty();
+          sample.draft_seconds = result.draft_gpu_milliseconds / 1000.0;
+          sample.verify_seconds = result.verify_gpu_milliseconds / 1000.0;
+          sample.select_seconds = result.select_gpu_milliseconds / 1000.0;
+        }
+        if (!selected.error.empty()) {
+          if (!limits.live) throw std::runtime_error(selected.error);
+          callbacks.reject(request, selected.error, BatchFailure::execution);
+          cancel(indices[row]);
+          continue;
+        }
+        auto count = static_cast<std::uint32_t>(selected.tokens.size());
+        if (request.honor_eos)
+          for (std::uint32_t i = 0; i < count; ++i)
+            if (backend.is_stop_token(selected.tokens[i])) { count = i + 1; break; }
+        emitted[row] = count;
+        if (proposals[row].capture)
+          mtp_capture->record(request, proposals[row], selected, decode_batches + 1, indices.size(), count);
+        if (proposals[row].capture_next && count == selected.tokens.size()) {
+          auto& probes = next_probes[row];
+          probes.position = proposals[row].position + count;
+          probes.pending_token = selected.tokens.back();
+          request.mtp_capture_probes = std::make_unique<MtpTargetProbes>(std::move(probes));
+        }
+        if (!stats.empty()) stats[row].accepted = std::min(selected.verification.accepted_drafts, count);
+        commits.push_back({static_cast<std::uint32_t>(row), request.execution,
+            inputs[row].position, count, request.terminal_hidden,
+            request.capture_logits, request.logprobs,
+            request.top_logprobs});
+        if (proposals[row].depth) {
+          const auto accepted = std::min(selected.verification.accepted_drafts, count);
+          request.mtp_previous_depth = proposals[row].depth;
+          request.mtp_previous_accepted = selected.verification.accepted_drafts;
+          ++request.mtp_cycles;
+          request.mtp_proposed += proposals[row].depth;
+          request.mtp_accepted += accepted;
+          if (request.mtp_accepted_histogram.size() <= accepted)
+            request.mtp_accepted_histogram.resize(accepted + 1);
+          ++request.mtp_accepted_histogram[accepted];
+          request.mtp_rejected_cycles += selected.verification.rejected_index < proposals[row].depth &&
+              selected.verification.rejected_index < count;
+          ++mtp_cycles;
+          mtp_proposed += proposals[row].depth;
+          mtp_accepted += std::min(selected.verification.accepted_drafts, count);
+          mtp_rejected_cycles += selected.verification.rejected_index < proposals[row].depth &&
+              selected.verification.rejected_index < count;
+        }
+      }
+      if (!commits.empty()) backend.commit_batch_mtp(commits);
+      backend.end_step("end batch MTP decode");
+      backend.synchronize("complete batch MTP commit");
+      for (std::size_t row = 0; row < indices.size(); ++row) {
+        if (!result.requests[row].error.empty()) continue;
+        auto& request = requests[indices[row]];
+        const auto& tokens = result.requests[row].tokens;
+        for (std::uint32_t i = 0; i < emitted[row]; ++i)
+          accept_constraint(request, tokens[i]);
+        request.outputs.insert(request.outputs.end(), tokens.begin(), tokens.begin() + emitted[row]);
+        outputs += emitted[row];
+        if (callbacks.metrics && request.phase != BatchPhase::cancelled && proposals[row].depth) {
+          auto& metrics = *callbacks.metrics;
+          const auto accepted = result.requests[row].verification.accepted_drafts;
+          ++metrics.mtp_rounds;
+          metrics.mtp_draft_tokens += proposals[row].depth;
+          metrics.mtp_accepted_tokens += accepted;
+          metrics.mtp_emitted_tokens += emitted[row];
+          metrics.mtp_rejected_rounds += accepted < proposals[row].depth;
+          for (std::uint32_t pos = 0; pos < accepted; ++pos) ++metrics.mtp_accepted_per_position.at(pos);
+        }
+        observe_output(request, emitted[row]);
+        const auto* bytes = request.capture_logits
+            ? backend.host_logits() +
+                  row * (mtp_depth + 1) * backend.limits().logit_row_bytes : nullptr;
+        const auto* scores = request.logprobs
+            ? backend.host_logprobs() +
+                  row * (mtp_depth + 1) : nullptr;
+        if (request.phase != BatchPhase::cancelled)
+          callbacks.emit(request, tokens.data(), emitted[row], bytes, scores);
+      }
+      return std::move(result.prefill_completed);
+    };
+    // Ordinary decode rows ride in the packed prefill forward, and prefill
+    // segments ride in a speculative round's verifier forward, when the
+    // backend supports it.
+    std::vector<std::size_t> fused_indices;
+    std::vector<BatchDecodeInput> fused_inputs;
+    std::uint32_t fused_depth = 0;
+    bool fused_speculate = false;
+    if (backend.limits().fused_decode || backend.limits().fused_mtp) {
+      collect_decode(fused_indices, fused_inputs);
+      if (!fused_inputs.empty()) {
+        fused_depth = decode_depth(fused_inputs.size());
+        fused_speculate = speculates(fused_indices, fused_depth);
+        if (fused_speculate ? !backend.limits().fused_mtp : !backend.limits().fused_decode) {
+          fused_indices.clear();
+          fused_inputs.clear();
+        }
+      }
+    }
+    std::vector<MtpStatsSample> fused_stats(mtp_stats && mtp_stats->enabled() ? fused_indices.size() : 0);
+    bool fused = false;
     const auto run_prefill = [&] {
       struct Selected {
         std::size_t work, owner;
@@ -568,20 +842,22 @@ bool BatchScheduler::step() {
       std::vector<Selected> selected;
       std::vector<BatchPrefillInput> inputs;
       std::uint32_t rows = 0;
+      std::optional<std::size_t> deferred;
       for (std::size_t attempt = 0; attempt < works.size() &&
            selected.size() < capacity && rows < limits.prefill_batch_tokens; ++attempt) {
-        const auto wi = prefill_turn++ % works.size();
+        const auto turn = prefill_turn++;
+        const auto wi = turn % works.size();
         auto* work = works[wi].get();
         if (!work || !work->execution || work->path.at_boundary() || work->path.releasable()) continue;
         if (!work->runnable && runnable_count() >= capacity) continue;
         const bool image_step = std::any_of(work->path.images().begin(), work->path.images().end(),
             [&](const auto& image) { return image.begin == work->path.completed(); });
         const auto planned = work->path.next_step(prefill_rows(*work));
-        // Packing must not introduce new attention/cache chunk boundaries just
-        // to consume a small remainder. The candidate leads the next forward.
+        // Chunks are never split to fill spare rows; a later chunk that fits may
+        // take them, and the first skipped chunk leads the next forward.
         if (!selected.empty() && planned.end - planned.begin > limits.prefill_batch_tokens - rows) {
-          --prefill_turn;
-          break;
+          if (!deferred) deferred = turn;
+          continue;
         }
         if (!cache.try_resize_batch(work->execution, work_horizon(*work))) {
           work->runnable = false;
@@ -606,18 +882,32 @@ bool BatchScheduler::step() {
         rows += step.end - step.begin;
         stop_waiting(requests[owner]);
       }
+      if (deferred) prefill_turn = *deferred;
       if (selected.empty()) return false;
       const auto wall = std::chrono::steady_clock::now();
+      const auto outputs_before = outputs;
       backend.begin_step("start shared prefill");
       std::vector<bool> completed;
       try {
         for (const auto& item : selected) log_event("prefill", item.trace);
         log_event("prefill_batch", number("segments", selected.size()) + "," + number("tokens", rows));
-        completed = backend.prefill_batch(inputs, [&](std::size_t index) {
+        if (!fused_indices.empty()) trace_decode(fused_indices, fused_speculate, fused_depth, true);
+        const std::function<bool(std::size_t)> continue_prefill = [&](std::size_t index) {
           poll(true);
           return !works[selected[index].work]->path.dependents().empty();
-        });
-        backend.end_step("end shared prefill");
+        };
+        if (fused_speculate) {
+          completed = run_speculative(fused_indices, fused_inputs, fused_depth, fused_stats, inputs, continue_prefill);
+        } else {
+          completed = backend.prefill_batch(inputs, continue_prefill, fused_inputs);
+          for (std::uint32_t row = 0; row < fused_indices.size(); ++row) {
+            auto& request = requests[fused_indices[row]];
+            request.mtp_capture_probes.reset();
+            sample_request(row, request);
+            if (request.terminal_hidden) backend.save_terminal(row, request.terminal_hidden);
+          }
+          backend.end_step("end shared prefill");
+        }
         poll(true);
         synchronize_prefill();
         backend.release_image();
@@ -640,6 +930,10 @@ bool BatchScheduler::step() {
         for (const auto& item : selected)
           if (works[item.work]) reject_work(item.work, error);
         if (!limits.live) throw;
+        for (const auto index : fused_indices) {
+          callbacks.reject(requests[index], error.what(), BatchFailure::execution);
+          cancel(index);
+        }
         progressed = true;
         return true;
       }
@@ -673,13 +967,16 @@ bool BatchScheduler::step() {
         capture_work(*work);
         drop_work(item.work);
       }
-      prefer_prefill = false;
+      if (!fused_indices.empty()) {
+        if (!fused_speculate) receive(fused_indices);
+        finish_decode(fused_indices, fused_inputs, fused_stats, wall, milliseconds, outputs_before, true);
+        fused = true;
+      }
       progressed = true;
       return true;
     };
-    // Alternate heads and chunks when both can run. If a chunk is blocked,
-    // try heads in this same turn so pressure cannot prevent forward progress.
-    bool ran_prefill = prefer_prefill && run_prefill();
+    // Prefill first so prompts it completes get their head in this same turn.
+    run_prefill();
     // Materialize only completed boundaries. The original ring remains the
     // immutable handoff state while children take private copies; the final
     // group adopts it directly, including after its first client cancels.
@@ -728,7 +1025,7 @@ bool BatchScheduler::step() {
         // hidden directly, allowing exact waiters even when another ring or
         // full snapshot cannot fit. receive() finishes GPU use before detach.
         if (work->hidden && request.prompt->size() == cursor && request.max_new_tokens == 1) {
-          if (ran_prefill || !ready(request)) continue;
+          if (!ready(request)) continue;
           credit_prefix(request, cursor);
           stop_waiting(request);
           initialize_output(request);
@@ -750,8 +1047,7 @@ bool BatchScheduler::step() {
               number("execution", work->execution) + "," + number("tokens", cursor));
           work->path.detach(index);
           drop_work(wi);
-          prefer_prefill = true;
-          ran_prefill = progressed = true;
+          progressed = true;
           break;
         }
         auto child = std::make_unique<BatchPrefixWork>(request, index, cursor);
@@ -832,11 +1128,10 @@ bool BatchScheduler::step() {
         break;
       }
     }
-    // Each turn runs one head or one bounded packed forward, then one decode
-    // batch. Save terminal hidden at every chunk so exact-cursor late joins
-    // remain usable after unrelated work overwrites executor scratch.
+    // Each turn runs one bounded packed forward, every ready head, then one
+    // decode batch. Save terminal hidden at every chunk so exact-cursor late
+    // joins remain usable after unrelated work overwrites executor scratch.
     for (auto index : active) {
-      if (ran_prefill) break;
       auto& request = requests[index];
       if (!request.outputs.empty() || request.phase == BatchPhase::cancelled || !ready(request)) continue;
       const auto wall = std::chrono::steady_clock::now();
@@ -852,15 +1147,17 @@ bool BatchScheduler::step() {
       request.prefill_seconds += seconds_since(wall);
       log_event("active_head", named(index) + "," + number("execution", request.execution) + "," +
           number("tokens", request.prompt->size()));
-      prefer_prefill = true;
-      ran_prefill = progressed = true;
-      break;
+      progressed = true;
     }
-    if (!ran_prefill) ran_prefill = run_prefill();
     // Batch scheduling work, not GPU rows: retain the selected microbatch
     // shapes and return through poll/retire between forwards. Charge a
     // head as one token so a stream of cache-hit requests cannot starve decode.
     // If no prefill can run, decode immediately, including under KV pressure.
+    // A fused turn already decoded every ready row.
+    if (fused) {
+      prefill_since_decode = 0;
+      return true;
+    }
     if (prefill_work) {
       prefill_since_decode += prefill_work;
       if (prefill_since_decode < limits.prefill_budget_tokens) return true;
@@ -868,204 +1165,17 @@ bool BatchScheduler::step() {
     prefill_since_decode = 0;
     std::vector<std::size_t> indices;
     std::vector<BatchDecodeInput> inputs;
-    for (const auto index : active) {
-      auto& request = requests[index];
-      if (request.phase == BatchPhase::cancelled ||
-          request.cursor != request.prompt->size() || request.outputs.empty() ||
-          !ready(request) || terminal(request)) continue;
-      inputs.push_back({request.execution,
-          static_cast<std::uint32_t>(request.prompt->size() + request.outputs.size() - 1),
-          request.outputs.back()});
-      indices.push_back(index);
-    }
+    collect_decode(indices, inputs);
     if (!inputs.empty()) {
       const auto wall = std::chrono::steady_clock::now();
       const auto outputs_before = outputs;
       std::vector<MtpStatsSample> stats(mtp_stats && mtp_stats->enabled() ? inputs.size() : 0);
       backend.begin_step("start batch decode");
-      const auto rows_per_request = limits.decode_width / inputs.size();
-      const auto depth = limits.decode_width
-          ? std::clamp<std::uint32_t>(rows_per_request ? rows_per_request - 1 : 0,
-                                      limits.mtp_min_depth, mtp_depth)
-          : mtp_depth;
-      const bool learned_depth = !limits.mtp_head.path.empty();
-      // Depth-zero rounds still use the verifier when the head is enabled, so
-      // their committed layer states can choose a positive depth next round.
-      const bool speculate = learned_depth || (depth && std::any_of(indices.begin(), indices.end(),
-          [&](std::size_t i) { return !requests[i].ordinary_decode &&
-              requests[i].outputs.size() + 1 < requests[i].max_new_tokens; }));
-      if (callbacks.trace) {
-        nlohmann::json ids = nlohmann::json::array(), image_ids = nlohmann::json::array();
-        for (const auto i : indices) {
-          ids.push_back(requests[i].id);
-          if (!requests[i].image_spans.empty()) image_ids.push_back(requests[i].id);
-        }
-        log_event("decode", "\"requests\":" + ids.dump() + ",\"image_requests\":" + image_ids.dump() +
-            ",\"mtp\":" + (speculate ? "true" : "false") + "," + number("mtp_depth", depth));
-      }
+      const auto depth = decode_depth(inputs.size());
+      const bool speculate = speculates(indices, depth);
+      trace_decode(indices, speculate, depth, false);
       if (speculate) {
-        std::vector<std::uint32_t> depths(indices.size(), depth);
-        if (learned_depth) {
-          std::vector<MtpDepthInput> head_inputs;
-          for (std::size_t row = 0; row < indices.size(); ++row) {
-            const auto& request = requests[indices[row]];
-            auto maximum = request.ordinary_decode ? 0 : std::min<std::uint32_t>(mtp_depth,
-                request.max_new_tokens - request.outputs.size() - 1);
-            maximum = std::min(maximum, checkpoint_distance(request, inputs[row].position) - 1);
-            head_inputs.push_back({request.execution, inputs[row].position, inputs[row].token,
-                static_cast<std::uint32_t>(request.outputs.size()), request.terminal_hidden, request.sampling,
-                request.mtp_previous_accepted, request.mtp_previous_depth, request.mtp_accepted, request.mtp_proposed,
-                std::min(limits.mtp_min_depth, maximum), maximum});
-          }
-          const auto head_begin = std::chrono::steady_clock::now();
-          depths = backend.predict_mtp_depths(head_inputs);
-          mtp_head_seconds += seconds_since(head_begin);
-        }
-        std::vector<BatchMtpInput> proposals;
-        proposals.reserve(indices.size());
-        std::vector<MtpCaptureFeatures> captures(mtp_capture ? indices.size() : 0);
-        std::vector<MtpTargetProbes> next_probes(mtp_capture && mtp_capture->enabled() ? indices.size() : 0);
-        std::uint32_t verifier_rows = 0;
-        for (std::size_t row = 0; row < indices.size(); ++row) {
-          auto& request = requests[indices[row]];
-          BatchMtpInput proposal;
-          proposal.execution = request.execution;
-          proposal.pending_token = inputs[row].token;
-          proposal.target_hidden = request.terminal_hidden;
-          proposal.position = inputs[row].position;
-          proposal.depth = request.ordinary_decode ? 0 : std::min<std::uint32_t>(depths[row],
-              request.max_new_tokens - request.outputs.size() - 1);
-          proposal.depth = std::min(proposal.depth, checkpoint_distance(request, proposal.position) - 1);
-          if (request.mtp_capture_probes) {
-            // Pair probes from the preceding committed target row with this
-            // round, never with the round that produced those probes.
-            const auto& probes = *request.mtp_capture_probes;
-            if (proposal.depth && probes.position == proposal.position && probes.pending_token == proposal.pending_token) {
-              captures[row].probes = std::move(*request.mtp_capture_probes);
-              proposal.capture = &captures[row];
-            }
-            request.mtp_capture_probes.reset();
-          }
-          if (!next_probes.empty() && proposal.depth && mtp_capture->select(request.accepted_order, request.mtp_cycles)) {
-            next_probes[row].layers = mtp_capture->layers();
-            proposal.capture_next = &next_probes[row];
-          }
-          verifier_rows += proposal.depth + 1;
-          ++mtp_depth_occupancy[proposal.depth];
-          proposal.temperature = request.sampling.temperature;
-          proposal.top_p = request.sampling.top_p;
-          proposal.top_k = request.sampling.top_k;
-          proposal.return_probabilities = request.logprobs;
-          if (request.constraint)
-            proposal.constraint_mask = [state = request.constraint.get()](
-                const std::uint32_t* drafts, std::uint32_t depth, std::uint32_t* masks) {
-              state->block_masks(drafts, depth, masks);
-            };
-          proposal.uniforms.resize(2 * proposal.depth + 1);
-          for (auto& u : proposal.uniforms)
-            u = std::min(std::uniform_real_distribution<float>(0, 1)(request.rng),
-                         std::nextafter(1.0F, 0.0F));
-          proposals.push_back(std::move(proposal));
-        }
-        const auto result = backend.run_batch_mtp(proposals);
-        constraint_draft_downloads += result.constraint_draft_downloads;
-        constraint_mask_uploads += result.constraint_mask_uploads;
-        constraint_draft_bytes += result.constraint_draft_bytes;
-        constraint_mask_bytes += result.constraint_mask_bytes;
-        mtp_verifier_rows += verifier_rows;
-        ++verifier_occupancy[verifier_rows];
-        mtp_draft_gpu_seconds += result.draft_gpu_milliseconds / 1000.0;
-        mtp_verify_gpu_seconds += result.verify_gpu_milliseconds / 1000.0;
-        mtp_select_gpu_seconds += result.select_gpu_milliseconds / 1000.0;
-        std::vector<std::uint32_t> emitted(indices.size());
-        std::vector<BatchMtpCommit> commits;
-        commits.reserve(indices.size());
-        for (std::size_t row = 0; row < indices.size(); ++row) {
-          auto& request = requests[indices[row]];
-          const auto& selected = result.requests[row];
-          if (!stats.empty()) {
-            auto& sample = stats[row];
-            sample.speculative = true;
-            sample.depth = proposals[row].depth;
-            sample.failed = !selected.error.empty();
-            sample.draft_seconds = result.draft_gpu_milliseconds / 1000.0;
-            sample.verify_seconds = result.verify_gpu_milliseconds / 1000.0;
-            sample.select_seconds = result.select_gpu_milliseconds / 1000.0;
-          }
-          if (!selected.error.empty()) {
-            if (!limits.live) throw std::runtime_error(selected.error);
-            callbacks.reject(request, selected.error, BatchFailure::execution);
-            cancel(indices[row]);
-            continue;
-          }
-          auto count = static_cast<std::uint32_t>(selected.tokens.size());
-          if (request.honor_eos)
-            for (std::uint32_t i = 0; i < count; ++i)
-              if (backend.is_stop_token(selected.tokens[i])) { count = i + 1; break; }
-          emitted[row] = count;
-          if (proposals[row].capture)
-            mtp_capture->record(request, proposals[row], selected, decode_batches + 1, indices.size(), count);
-          if (proposals[row].capture_next && count == selected.tokens.size()) {
-            auto& probes = next_probes[row];
-            probes.position = proposals[row].position + count;
-            probes.pending_token = selected.tokens.back();
-            request.mtp_capture_probes = std::make_unique<MtpTargetProbes>(std::move(probes));
-          }
-          if (!stats.empty()) stats[row].accepted = std::min(selected.verification.accepted_drafts, count);
-          commits.push_back({static_cast<std::uint32_t>(row), request.execution,
-              inputs[row].position, count, request.terminal_hidden,
-              request.capture_logits, request.logprobs,
-              request.top_logprobs});
-          if (proposals[row].depth) {
-            const auto accepted = std::min(selected.verification.accepted_drafts, count);
-            request.mtp_previous_depth = proposals[row].depth;
-            request.mtp_previous_accepted = selected.verification.accepted_drafts;
-            ++request.mtp_cycles;
-            request.mtp_proposed += proposals[row].depth;
-            request.mtp_accepted += accepted;
-            if (request.mtp_accepted_histogram.size() <= accepted)
-              request.mtp_accepted_histogram.resize(accepted + 1);
-            ++request.mtp_accepted_histogram[accepted];
-            request.mtp_rejected_cycles += selected.verification.rejected_index < proposals[row].depth &&
-                selected.verification.rejected_index < count;
-            ++mtp_cycles;
-            mtp_proposed += proposals[row].depth;
-            mtp_accepted += std::min(selected.verification.accepted_drafts, count);
-            mtp_rejected_cycles += selected.verification.rejected_index < proposals[row].depth &&
-                selected.verification.rejected_index < count;
-          }
-        }
-        if (!commits.empty()) backend.commit_batch_mtp(commits);
-        backend.end_step("end batch MTP decode");
-        backend.synchronize("complete batch MTP commit");
-        for (std::size_t row = 0; row < indices.size(); ++row) {
-          if (!result.requests[row].error.empty()) continue;
-          auto& request = requests[indices[row]];
-          const auto& tokens = result.requests[row].tokens;
-          for (std::uint32_t i = 0; i < emitted[row]; ++i)
-            accept_constraint(request, tokens[i]);
-          request.outputs.insert(request.outputs.end(), tokens.begin(), tokens.begin() + emitted[row]);
-          outputs += emitted[row];
-          if (callbacks.metrics && request.phase != BatchPhase::cancelled && proposals[row].depth) {
-            auto& metrics = *callbacks.metrics;
-            const auto accepted = result.requests[row].verification.accepted_drafts;
-            ++metrics.mtp_rounds;
-            metrics.mtp_draft_tokens += proposals[row].depth;
-            metrics.mtp_accepted_tokens += accepted;
-            metrics.mtp_emitted_tokens += emitted[row];
-            metrics.mtp_rejected_rounds += accepted < proposals[row].depth;
-            for (std::uint32_t pos = 0; pos < accepted; ++pos) ++metrics.mtp_accepted_per_position.at(pos);
-          }
-          observe_output(request, emitted[row]);
-          const auto* bytes = request.capture_logits
-              ? backend.host_logits() +
-                    row * (mtp_depth + 1) * backend.limits().logit_row_bytes : nullptr;
-          const auto* scores = request.logprobs
-              ? backend.host_logprobs() +
-                    row * (mtp_depth + 1) : nullptr;
-          if (request.phase != BatchPhase::cancelled)
-            callbacks.emit(request, tokens.data(), emitted[row], bytes, scores);
-        }
+        run_speculative(indices, inputs, depth, stats, {}, {});
       } else {
         for (const auto index : indices) requests[index].mtp_capture_probes.reset();
         backend.decode_batch(inputs);
@@ -1078,48 +1188,7 @@ bool BatchScheduler::step() {
         backend.end_step("end batch decode");
         receive(indices);
       }
-      const float milliseconds = backend.elapsed("time batch decode");
-      decode_gpu_seconds += milliseconds / 1000.0;
-      const auto elapsed = seconds_since(wall);
-      for (const auto index : indices) {
-        requests[index].decode_seconds += elapsed;
-        requests[index].decode_gpu_seconds += milliseconds / 1000.0;
-      }
-      for (const auto index : indices) {
-        auto& request = requests[index];
-        const auto cursor = cache.processed_tokens(request.execution);
-        const auto source = trigger_at(request, cursor);
-        if (source && request.phase != BatchPhase::cancelled) {
-          const auto tokens = processed_history(request);
-          const auto checkpoint = cache.try_capture(request.execution, tokens, request.terminal_hidden,
-              backend.context(), *source, !request.controls.named(), request.controls.priority, true, false,
-              request.image_spans);
-          remember_checkpoint(request, checkpoint);
-        }
-      }
-      decode_tokens += outputs - outputs_before;
-      ++decode_batches;
-      ++occupancy[inputs.size()];
-      for (std::size_t row = 0; row < stats.size(); ++row) {
-        const auto& request = requests[indices[row]];
-        auto& sample = stats[row];
-        sample.batch_id = decode_batches;
-        sample.batch_size = inputs.size();
-        sample.output_begin = inputs[row].position - request.prompt->size() + 1;
-        sample.emitted = request.outputs.size() - sample.output_begin;
-        sample.wall_seconds = elapsed;
-        sample.gpu_seconds = milliseconds / 1000.0;
-        mtp_stats->observe(request, sample);
-      }
-      progressed = true;
-      if (decode_batches % 128 == 0)
-        console::event("batch_progress",
-            {{"completed", completed}, {"outputs", outputs},
-             {"active", active.size()}, {"decode_batches", decode_batches}},
-            limits.live ? std::string{} :
-                "Batch progress: " + console::number(completed) + " completed, " +
-                console::number(active.size()) + " active, " +
-                console::number(outputs) + " output tokens");
+      finish_decode(indices, inputs, stats, wall, backend.elapsed("time batch decode"), outputs_before, false);
     }
     if (!progressed && has_pending()) {
       // Live decoders can only be blocked here by their output writes.
@@ -1292,6 +1361,7 @@ void BatchScheduler::write_live_stats(std::ostream& out) const {
         << ",\"host_sampling_scratch_bytes\":" << backend.host_scratch_bytes()
         << ",\"device_sampling_scratch_bytes\":" << backend.sampling_scratch_bytes()
         << ",\"decode_tokens\":" << decode_tokens << ",\"decode_batches\":" << decode_batches
+        << ",\"fused_decode_batches\":" << fused_decode_batches
         << ",\"decode_gpu_seconds\":" << decode_gpu_seconds
         << ",\"mtp_cycles\":" << mtp_cycles << ",\"mtp_proposed\":" << mtp_proposed
         << ",\"mtp_accepted\":" << mtp_accepted << ",\"mtp_verifier_rows\":" << mtp_verifier_rows
@@ -1576,6 +1646,7 @@ void BatchScheduler::write_summary(std::ostream& summary) const {
           << ",\"prefix_capture_seconds\":" << prefix_capture_seconds
           << ",\"kv_retained_bytes\":" << stats.gpu.used
           << ",\"decode_tokens\":" << decode_tokens << ",\"decode_batches\":" << decode_batches
+          << ",\"fused_decode_batches\":" << fused_decode_batches
           << ",\"decode_gpu_seconds\":" << decode_gpu_seconds
           << ",\"prefill_gpu_seconds\":" << prefill_gpu_seconds
           << ",\"wall_seconds\":" << elapsed << ",\"peak_batch_size\":" << peak_batch

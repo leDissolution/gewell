@@ -2,7 +2,10 @@
 #include "../src/models/gemma4/31b/sm120/mtp/cuda.cuh"
 #include "gewell/bf16_primitives.h"
 
+#include <cmath>
+#include <cstring>
 #include <iostream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -22,6 +25,34 @@ __global__ void fill(BF16* values, unsigned count, unsigned tag) {
   values[i] = __float2bfloat16_rn((int(hash & 255) - 127) * scale);
 }
 
+float bf16_value(unsigned short bits) {
+  const unsigned word = unsigned(bits) << 16;
+  float value;
+  std::memcpy(&value, &word, sizeof(value));
+  return value;
+}
+
+// The fused kernel keeps every BF16 rounding boundary of the separate chain
+// but reduces in a different FP32 order, so a rare element may round one BF16
+// step away. Anything beyond that is a real error.
+void require_close(const BF16* actual, const Buffer& expected, const char* name) {
+  std::vector<unsigned short> a(expected.size() / 2), b(a.size());
+  check(cudaMemcpy(a.data(), actual, expected.size(), cudaMemcpyDeviceToHost),
+        "read fused normalization");
+  check(cudaMemcpy(b.data(), expected.data(), expected.size(), cudaMemcpyDeviceToHost),
+        "read separate normalization");
+  std::size_t different = 0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (a[i] == b[i]) continue;
+    ++different;
+    const float x = bf16_value(a[i]), y = bf16_value(b[i]);
+    if (!(std::fabs(x - y) <= std::fabs(y) * 0x1p-7F))
+      throw std::runtime_error(std::string(name) + " differs by more than one BF16 step");
+  }
+  if (different * 1000 > a.size())
+    throw std::runtime_error(std::string(name) + " differs in more than 0.1% of elements");
+}
+
 void require_equal(const BF16* actual, const Buffer& expected) {
   std::vector<unsigned short> a(expected.size() / 2), b(a.size());
   check(cudaMemcpy(a.data(), actual, expected.size(), cudaMemcpyDeviceToHost),
@@ -37,13 +68,13 @@ void test(unsigned rows) {
   Buffer original(count * 2), residual(count * 2),
       expected(count * 2), temporary(count * 2),
       expected_output(count * 2), post(kHidden * 2), next(kHidden * 2), scalar(2);
-  // Production h0/h1/h2 are disjoint slices of one allocation. Keep that
-  // contract here, with BF16-only alignment and a guard at each slice boundary.
-  const unsigned stride = count + 2;
+  // Production h0/h1/h2 are disjoint, 256-byte aligned slices of one
+  // allocation. Keep the minimum 16-byte alignment with a guard row between.
+  const unsigned stride = count + 16;
   Buffer state(3 * stride * 2);
-  auto* branch = state.at<BF16>(2);
-  auto* residual_view = state.at<BF16>((stride + 1) * 2);
-  auto* output = state.at<BF16>((2 * stride + 1) * 2);
+  auto* branch = state.at<BF16>(16);
+  auto* residual_view = state.at<BF16>((stride + 8) * 2);
+  auto* output = state.at<BF16>((2 * stride + 8) * 2);
   check(cudaMemset(state.data(), 0xa5, state.size()), "initialize normalization guards");
   const auto initialize = [](Buffer& buffer, unsigned tag) {
     const unsigned count = buffer.size() / 2;
@@ -74,24 +105,24 @@ void test(unsigned rows) {
       branch, post.at<BF16>(0), residual_view, Scale ? scalar.at<BF16>(0) : nullptr,
       next.at<BF16>(0), output);
   check(cudaGetLastError(), "fused normalization launch");
-  require_equal(branch, expected);
-  require_equal(output, expected_output);
+  require_close(branch, expected, "residual");
+  require_close(output, expected_output, "normalized output");
   require_equal(residual_view, residual);
   for (unsigned slice = 0; slice < 3; ++slice)
-    for (unsigned offset : {slice * stride, (slice + 1) * stride - 1}) {
+    for (unsigned offset : {slice * stride, slice * stride + 7, (slice + 1) * stride - 1}) {
       unsigned short guard;
       check(cudaMemcpy(&guard, state.at<BF16>(offset * 2), 2, cudaMemcpyDeviceToHost),
             "read normalization guard");
       if (guard != 0xa5a5) throw std::runtime_error("normalization modified a slice guard");
     }
   std::cout << "rows=" << rows << " scale=" << Scale
-            << " residual=exact normalized=exact shared_slices=exact guards=exact\n";
+            << " residual=close normalized=close shared_slices=exact guards=exact\n";
 }
 }  // namespace
 
 int main() {
   try {
-    for (unsigned rows : {1U, 2U, 3U, 4U, 5U, 17U, 32U, 64U, 128U, 129U, 512U, 1280U}) {
+    for (unsigned rows : {1U, 2U, 3U, 4U, 5U, 17U, 32U, 64U, 128U, 129U, 512U, 1280U, 4096U}) {
       test<false>(rows);
       test<true>(rows);
     }

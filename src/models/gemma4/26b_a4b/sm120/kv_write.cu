@@ -43,18 +43,21 @@ __global__ void write_rows(const B* key, const B* value, kv_cache::DeviceView ca
   write_row<Global>(key,value,cache,position,first+blockIdx.y,blockIdx.x);
 }
 
-constexpr unsigned kBatchSize=32;
+constexpr unsigned kBatchSize=128;
 struct WriteTile {
   CacheWriteInput input;
   unsigned first, end;
 };
 struct WriteBatch { WriteTile tiles[kBatchSize]; };
 template <bool Global>
-__global__ void write_batch_rows(const __grid_constant__ WriteBatch batch) {
-  unsigned index=0;
-  while (blockIdx.x>=batch.tiles[index].end) ++index;
-  const auto& tile=batch.tiles[index];
-  const unsigned token=tile.first+blockIdx.x-(index?batch.tiles[index-1].end:0);
+__global__ void write_batch_rows(const __grid_constant__ WriteBatch batch, unsigned count) {
+  unsigned low=0, high=count-1;
+  while (low<high) {
+    const unsigned middle=(low+high)/2;
+    if (blockIdx.x>=batch.tiles[middle].end) low=middle+1; else high=middle;
+  }
+  const auto& tile=batch.tiles[low];
+  const unsigned token=tile.first+blockIdx.x-(low?batch.tiles[low-1].end:0);
   write_row<Global>(tile.input.key,tile.input.value,tile.input.cache,
       tile.input.position,token,blockIdx.y);
 }
@@ -102,8 +105,8 @@ void write_cache_batch(const std::vector<CacheWriteInput>& inputs, bool global, 
   unsigned count=0, rows=0;
   const auto flush=[&] {
     if (!count) return;
-    if (global) write_batch_rows<true><<<dim3(rows,2),256,0,stream>>>(batch);
-    else write_batch_rows<false><<<dim3(rows,8),256,0,stream>>>(batch);
+    if (global) write_batch_rows<true><<<dim3(rows,2),256,0,stream>>>(batch,count);
+    else write_batch_rows<false><<<dim3(rows,8),256,0,stream>>>(batch,count);
     cuda_detail::check_cuda(cudaGetLastError(),"26B batched cache write launch");
     count=rows=0;
   };

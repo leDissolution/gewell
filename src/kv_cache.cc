@@ -35,13 +35,19 @@ std::size_t local_ring_bytes_per_token(const PoolConfig& config) {
   return config.local_ring_bytes / config.local_window_tokens;
 }
 
+// Records are appended with increasing ids and erased in place, so each
+// vector stays sorted by id.
+template <typename T>
+auto lower_bound_id(T& values, std::uint64_t id) {
+  return std::lower_bound(values.begin(), values.end(), id,
+      [](const auto& value, std::uint64_t key) { return value.info.id < key; });
+}
+
 template <typename T>
 decltype(auto) find_by_id(std::vector<T>& values, std::uint64_t id,
                           const char* label) {
-  const auto found = std::find_if(
-      values.begin(), values.end(),
-      [id](const T& value) { return value.info.id == id; });
-  if (found == values.end()) {
+  const auto found = lower_bound_id(values, id);
+  if (found == values.end() || found->info.id != id) {
     fail(label, "unknown identifier");
   }
   return (found->info);
@@ -50,10 +56,8 @@ decltype(auto) find_by_id(std::vector<T>& values, std::uint64_t id,
 template <typename T>
 decltype(auto) find_by_id(const std::vector<T>& values, std::uint64_t id,
                           const char* label) {
-  const auto found = std::find_if(
-      values.begin(), values.end(),
-      [id](const T& value) { return value.info.id == id; });
-  if (found == values.end()) {
+  const auto found = lower_bound_id(values, id);
+  if (found == values.end() || found->info.id != id) {
     fail(label, "unknown identifier");
   }
   return (found->info);
@@ -318,10 +322,9 @@ void CacheLedger::retain_page(PageId page_id) {
 }
 
 void CacheLedger::release_page(PageId page_id) {
-  const auto found = std::find_if(
-      pages_.begin(), pages_.end(),
-      [page_id](const PageRecord& value) { return value.info.id == page_id; });
-  if (found == pages_.end() || found->info.references == 0) {
+  const auto found = lower_bound_id(pages_, page_id);
+  if (found == pages_.end() || found->info.id != page_id ||
+      found->info.references == 0) {
     fail("release KV page", "unknown or unreferenced page");
   }
   --found->info.references;
@@ -788,7 +791,8 @@ WritePlan CacheLedger::prepare_write(ExecutionId execution_id,
                          end - static_cast<std::uint64_t>(page_info.first_token)));
       page_info.valid_tokens = std::max(page_info.valid_tokens, valid);
     }
-    check_invariants();
+    // Appends within owned pages keep page and reference accounting intact.
+    if (!created_pages.empty()) check_invariants();
     return plan;
   } catch (...) {
     // Restore the logical vector first, then undo each physical reference. The

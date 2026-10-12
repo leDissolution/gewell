@@ -17,7 +17,8 @@
 
 namespace gewell::mtp_target {
 using BFloat16 = __nv_bfloat16;
-inline constexpr std::uint32_t kMaxDepth = 1279;
+inline constexpr std::uint32_t kMaxVerifierRows = 4096;
+inline constexpr std::uint32_t kMaxDepth = kMaxVerifierRows - 1;
 using Weights = std::array<const BFloat16*, gemma4_31b::kLogicalTensorCount>;
 
 using Caches = std::array<kv_cache::DeviceView, gemma4_31b::kLayerCount>;

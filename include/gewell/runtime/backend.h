@@ -31,6 +31,10 @@ struct BackendLimits {
   std::vector<std::uint32_t> stop_tokens;
   std::uint32_t max_image_tokens{};
   MtpCaptureGeometry mtp_capture;
+  // prefill_batch accepts single-row decode inputs in the same forward.
+  bool fused_decode{};
+  // run_batch_mtp accepts prefill segments in its verifier forward.
+  bool fused_mtp{};
 };
 struct BatchMemoryPlan {
   std::size_t staging_bytes{}, hidden_slots{}, hidden_staging_bytes{}, committed_kv_bytes{};
@@ -81,6 +85,8 @@ struct BatchMtpOutcome {
   float draft_gpu_milliseconds{}, verify_gpu_milliseconds{}, select_gpu_milliseconds{};
   std::uint32_t constraint_draft_downloads{}, constraint_mask_uploads{};
   std::size_t constraint_draft_bytes{}, constraint_mask_bytes{};
+  // Per riding prefill segment, as returned by prefill_batch.
+  std::vector<bool> prefill_completed;
 };
 struct BatchMtpCommit {
   std::uint32_t row{};
@@ -131,9 +137,12 @@ class ExecutionBackend {
   // features stay live through the shared forward. Poll between serial image
   // encodes and before their decoder dispatch; false skips a cancelled segment.
   // All-text forwards poll at the scheduler's completion boundary. The returned
-  // flags identify segments whose decoder work was enqueued in full.
+  // flags identify segments whose decoder work was enqueued in full. Nonempty
+  // `decode` (fused_decode only) appends single-row inputs to the same forward;
+  // their output rows then behave as after decode_batch.
   virtual std::vector<bool> prefill_batch(const std::vector<BatchPrefillInput>&,
-      const std::function<bool(std::size_t)>& continue_prefill) = 0;
+      const std::function<bool(std::size_t)>& continue_prefill,
+      const std::vector<BatchDecodeInput>& decode) = 0;
   // The scheduler calls this only after queued prefill work has completed.
   virtual void release_image() = 0;
   virtual void prefix_head_step(kv_cache::ExecutionId, TerminalState) = 0;
@@ -143,7 +152,11 @@ class ExecutionBackend {
   virtual void summarize_batch_row(std::uint32_t, const SamplingSettings&, std::uint32_t,
                                    const std::uint32_t*) = 0;
   virtual void check_constraint_sampling() = 0;
-  virtual BatchMtpOutcome run_batch_mtp(const std::vector<BatchMtpInput>&) = 0;
+  // Nonempty `prefill` (fused_mtp only) rides in the verifier forward with
+  // prefill_batch semantics; it never changes the MTP outputs' contract.
+  virtual BatchMtpOutcome run_batch_mtp(const std::vector<BatchMtpInput>&,
+      const std::vector<BatchPrefillInput>& prefill,
+      const std::function<bool(std::size_t)>& continue_prefill) = 0;
   virtual std::vector<std::uint32_t> predict_mtp_depths(const std::vector<MtpDepthInput>&) = 0;
   virtual void commit_batch_mtp(const std::vector<BatchMtpCommit>&) = 0;
   virtual void download_ids(std::size_t) = 0;

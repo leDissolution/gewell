@@ -141,28 +141,54 @@ __device__ __forceinline__ uint4 load_compact_shared_eight(
   return kv_storage::unpack_eight(packed, scale);
 }
 
-// A complete 32-key tile stays inside one 256-token page. Stage the packed
-// bytes (including their scales) while the previous tile's tensor work runs.
-// Tails, staged rows and unaligned views retain the original direct reader.
+// A complete 32-key tile stays inside one 256-token page. One bulk copy stages
+// the packed bytes (including their scales) while the previous tile's tensor
+// work runs. Tails, staged rows and unaligned views retain the direct reader.
+__device__ __forceinline__ void init_compact_barrier(std::uint64_t* barrier) {
+  if (threadIdx.x == 0) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;"
+        : : "r"(static_cast<unsigned>(__cvta_generic_to_shared(barrier))) : "memory");
+    asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
+  }
+  __syncthreads();
+}
+
+// Every caller has passed a block barrier since its last read of destination.
 template <bool Paged>
 __device__ __forceinline__ bool stage_compact_tile(
-    BF16* destination, const Cache& cache, unsigned head,
-    unsigned begin, unsigned base) {
+    BF16* destination, std::uint64_t* barrier, const Cache& cache,
+    unsigned head, unsigned begin, unsigned base) {
   if (cache.format != kv_cache::Format::fp8 || begin + kKeysPerTile > base)
     return false;
   const auto* source = compact_record<Paged>(cache, head, begin);
   if (reinterpret_cast<std::uintptr_t>(source) & 15U) return false;
-  for (unsigned offset = threadIdx.x * 16; offset < kCompactTileBytes;
-       offset += kThreads * 16) {
-    const auto shared = static_cast<unsigned>(__cvta_generic_to_shared(
-        reinterpret_cast<unsigned char*>(destination) + offset));
-    const auto global = __cvta_generic_to_global(
-        reinterpret_cast<const unsigned char*>(source) + offset);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
-        : : "r"(shared), "l"(global) : "memory");
+  if (threadIdx.x == 0) {
+    const auto mbarrier = static_cast<unsigned>(__cvta_generic_to_shared(barrier));
+    asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+        : : "r"(mbarrier), "r"(kCompactTileBytes) : "memory");
+    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes"
+        " [%0], [%1], %2, [%3];"
+        : : "r"(static_cast<unsigned>(__cvta_generic_to_shared(destination))),
+            "l"(__cvta_generic_to_global(source)), "r"(kCompactTileBytes),
+            "r"(mbarrier)
+        : "memory");
   }
-  asm volatile("cp.async.commit_group;" : : : "memory");
   return true;
+}
+
+__device__ __forceinline__ void wait_compact_tile(std::uint64_t* barrier, unsigned& phase) {
+  const auto mbarrier = static_cast<unsigned>(__cvta_generic_to_shared(barrier));
+  unsigned done;
+  do {
+    asm volatile("{\n"
+        ".reg .pred p;\n"
+        "mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
+        "selp.u32 %0, 1, 0, p;\n"
+        "}"
+        : "=r"(done) : "r"(mbarrier), "r"(phase) : "memory");
+  } while (!done);
+  phase ^= 1;
 }
 
 template <bool Global, bool Paged, bool Frozen = false, bool Buffered = false, unsigned Heads = kHeads>
@@ -192,6 +218,7 @@ __device__ __forceinline__ void partial_attention_body(
       pv_probabilities[QueriesPerKv * kKeysPerTile];
   __shared__ float next_maximum[QueriesPerKv];
   __shared__ float added_denominator[QueriesPerKv];
+  __shared__ std::uint64_t compact_barrier;
 
   const unsigned kv_head = grid_x;
   const unsigned tile_row = grid_y;
@@ -250,18 +277,27 @@ __device__ __forceinline__ void partial_attention_body(
   float denominator = 0.0F;
 
   bool ready = false;
-  if constexpr (Buffered)
-    ready = stage_compact_tile<Paged>(raw, cache, kv_head,
+  unsigned phase = 0;
+  if constexpr (Buffered) {
+    init_compact_barrier(&compact_barrier);
+    ready = stage_compact_tile<Paged>(raw, &compact_barrier, cache, kv_head,
                                       split * kKeysPerTile, base);
+  }
 
   for (unsigned begin = first + split * kKeysPerTile; begin <= last;
        begin += splits * kKeysPerTile) {
-    if (ready) {
-      asm volatile("cp.async.wait_group 0;" : : : "memory");
-      __syncthreads();
-    }
+    if (ready) wait_compact_tile(&compact_barrier, phase);
     const unsigned load_count = min(kKeysPerTile, last - begin + 1);
     const unsigned count = load_count;
+    // Complete committed FP8 local tiles fetch K and V together, keeping
+    // V's packed bytes in registers until QK and softmax are done.
+    constexpr unsigned LocalLoads = kKeysPerTile * 256 / (Threads * 8);
+    const bool packed_local = !Global && cache.format == kv_cache::Format::fp8 &&
+        begin + kKeysPerTile <= base &&
+        !((reinterpret_cast<std::uintptr_t>(cache.key) |
+           reinterpret_cast<std::uintptr_t>(cache.value)) & 7U);
+    uint2 value_bytes[LocalLoads];
+    float value_scales[LocalLoads];
     if constexpr (Global) {
       // Stage eight BF16 elements per copy, including frozen assistant KV.
       // Each vector stays wholly inside or outside the rotated dimensions.
@@ -292,6 +328,25 @@ __device__ __forceinline__ void partial_attention_body(
         }
         *reinterpret_cast<uint4*>(tile + (i / D) * TileWidth + i % D) = value;
       }
+    } else if (packed_local) {
+      uint2 key_bytes[LocalLoads];
+      float key_scales[LocalLoads];
+      const unsigned d = threadIdx.x * 8 % D;
+#pragma unroll
+      for (unsigned j = 0; j < LocalLoads; ++j) {
+        const auto record = std::size_t(kv_head) * 1024 +
+            (begin + (threadIdx.x * 8 + j * Threads * 8) / D) % 1024;
+        const auto* k = reinterpret_cast<const unsigned char*>(kv_storage::row(cache.key, record, D, cache.format));
+        const auto* v = reinterpret_cast<const unsigned char*>(kv_storage::row(cache.value, record, D, cache.format));
+        key_bytes[j] = __ldg(reinterpret_cast<const uint2*>(k + d));
+        value_bytes[j] = __ldg(reinterpret_cast<const uint2*>(v + d));
+        key_scales[j] = __ldg(reinterpret_cast<const float*>(k + D));
+        value_scales[j] = __ldg(reinterpret_cast<const float*>(v + D));
+      }
+#pragma unroll
+      for (unsigned j = 0; j < LocalLoads; ++j)
+        *reinterpret_cast<uint4*>(tile + threadIdx.x * 8 + j * Threads * 8) =
+            kv_storage::unpack_eight(key_bytes[j], key_scales[j]);
     } else {
       for (unsigned i = threadIdx.x * 8; i < load_count * D; i += Threads * 8) {
         const unsigned position = begin + i / D;
@@ -404,6 +459,11 @@ __device__ __forceinline__ void partial_attention_body(
                     : kv_storage::load_eight(record, 128 + d, 640, cache.format, 128);
         *reinterpret_cast<uint4*>(tile + (i / D) * TileWidth + i % D) = value;
       }
+    } else if (packed_local) {
+#pragma unroll
+      for (unsigned j = 0; j < LocalLoads; ++j)
+        *reinterpret_cast<uint4*>(tile + threadIdx.x * 8 + j * Threads * 8) =
+            kv_storage::unpack_eight(value_bytes[j], value_scales[j]);
     } else {
       for (unsigned i = threadIdx.x * 8; i < load_count * D; i += Threads * 8) {
         const unsigned position = begin + i / D;
@@ -417,7 +477,7 @@ __device__ __forceinline__ void partial_attention_body(
     // K and V have both consumed the packed tile. Only now may the next
     // asynchronous copy overwrite it; the existing arithmetic stays intact.
     if constexpr (Buffered)
-      ready = stage_compact_tile<Paged>(raw, cache, kv_head,
+      ready = stage_compact_tile<Paged>(raw, &compact_barrier, cache, kv_head,
           begin + splits * kKeysPerTile, base);
     const float new_maximum = next_maximum[score_group];
     const float old_scale = expf(maximum - new_maximum);
@@ -526,14 +586,14 @@ __device__ __forceinline__ void matrix_load_b(unsigned (&b)[2], const BF16* addr
         : "=r"(b[0]), "=r"(b[1]) : "r"(shared));
 }
 
-template <bool Paged>
+template <bool Paged, unsigned Heads = kHeads>
 __device__ __forceinline__ void global_four_rows_body(
     const BF16* query, const BF16* staged_key, const BF16* staged_value,
     Cache cache, const BF16* k_norm, std::uint32_t base, std::uint32_t rows,
     std::uint32_t first_row, std::uint32_t splits,
     float* partial, float* maxima, float* denominators,
     unsigned grid_x, unsigned grid_y, unsigned grid_z) {
-  constexpr unsigned D = 512, Stride = 520;
+  constexpr unsigned D = 512, Stride = 520, KvHeads = Heads / 8;
   extern __shared__ __align__(32) unsigned char workspace[];
   auto* keys = reinterpret_cast<BF16*>(workspace);
   auto* values = keys + kKeysPerTile * Stride;
@@ -567,15 +627,15 @@ __device__ __forceinline__ void global_four_rows_body(
   float numerator[16][4]{};
   float maximum[2]{-CUDART_INF_F, -CUDART_INF_F}, denominator[2]{};
 
-  bool ready = stage_compact_tile<Paged>(raw, cache, head,
+  __shared__ std::uint64_t compact_barrier;
+  unsigned phase = 0;
+  init_compact_barrier(&compact_barrier);
+  bool ready = stage_compact_tile<Paged>(raw, &compact_barrier, cache, head,
                                         grid_z * kKeysPerTile, base);
 
   for (unsigned begin = grid_z * kKeysPerTile; begin <= last;
        begin += splits * kKeysPerTile) {
-    if (ready) {
-      asm volatile("cp.async.wait_group 0;" : : : "memory");
-      __syncthreads();
-    }
+    if (ready) wait_compact_tile(&compact_barrier, phase);
     const unsigned count = min(kKeysPerTile, last - begin + 1);
     const BF16* committed = ready ? raw :
         begin < base ? compact_record<Paged>(cache, head, begin) : nullptr;
@@ -609,7 +669,7 @@ __device__ __forceinline__ void global_four_rows_body(
         const BF16* source;
         const BF16* rotated_key = nullptr;
         if (position >= base) {
-          source = staged_value + (std::size_t(position - base) * 4 + head) * D + d;
+          source = staged_value + (std::size_t(position - base) * KvHeads + head) * D + d;
           if (rotated)
             rotated_key = staged_key + (std::size_t(head) * rows + position - base) * D + d;
         } else {
@@ -657,7 +717,7 @@ __device__ __forceinline__ void global_four_rows_body(
     // The shared K/V matrices no longer depend on raw. Overlap the next
     // packed copy with QK/PV, retaining L2 prefetch for the direct reader.
     const unsigned prefetch_begin = begin + splits * kKeysPerTile;
-    ready = stage_compact_tile<Paged>(raw, cache, head, prefetch_begin, base);
+    ready = stage_compact_tile<Paged>(raw, &compact_barrier, cache, head, prefetch_begin, base);
     if (!ready && prefetch_begin < base && prefetch_begin <= last) {
       const auto* prefetch_row = compact_record<Paged>(cache, head, prefetch_begin);
       constexpr unsigned LineBytes = 128;
@@ -747,7 +807,7 @@ __device__ __forceinline__ void global_four_rows_body(
       // masked future rows must not contaminate earlier queries through 0*NaN.
       for (unsigned token = 0; token < count; ++token) {
         if (begin + token < base) continue;
-        const auto* source = staged_value + (std::size_t(begin + token - base) * 4 + head) * D;
+        const auto* source = staged_value + (std::size_t(begin + token - base) * KvHeads + head) * D;
 #pragma unroll
         for (unsigned n = 0; n < 16; ++n) {
 #pragma unroll
@@ -769,7 +829,7 @@ __device__ __forceinline__ void global_four_rows_body(
 #pragma unroll
   for (unsigned r = 0; r < 2; ++r) {
     if (row0 + r >= rows) continue;
-    const std::size_t result = (std::size_t(grid_y * 4 + pair * 2 + r) * kHeads + query_head) * splits + grid_z;
+    const std::size_t result = (std::size_t(grid_y * 4 + pair * 2 + r) * Heads + query_head) * splits + grid_z;
 #pragma unroll
     for (unsigned n = 0; n < 16; ++n) {
       const unsigned d = column_warp * 8 + n * 32 + (lane % 4) * 2;
@@ -812,14 +872,14 @@ void launch_global_four_rows(dim3 grid, const BF16* query, const BF16* staged_ke
 // Eight causal rows and their two GQA heads fill the 16 MMA rows. Each lane
 // group retains the sliding-window bounds for its query. Softmax stays FP32;
 // P*V rounds probabilities once to BF16 and accumulates in FP32 registers.
-template<bool Prefetch>
+template<bool Prefetch, unsigned Heads = kHeads>
 __device__ __forceinline__ void local_eight_rows_body(
     const BF16* query, const BF16* staged_key, const BF16* staged_value,
     Cache cache, std::uint32_t base, std::uint32_t rows,
     std::uint32_t first_row, std::uint32_t splits,
     float* partial, float* maxima, float* denominators,
     unsigned grid_x, unsigned grid_y, unsigned grid_z) {
-  constexpr unsigned D = 256, Stride = 264;
+  constexpr unsigned D = 256, Stride = 264, KvHeads = Heads / 2;
   __shared__ __align__(32) BF16 keys[32 * Stride], values[32 * Stride];
   __shared__ __align__(32) BF16 queries[16 * Stride];
   __shared__ float warp_maxima[4 * 16], warp_sums[4 * 16];
@@ -842,17 +902,51 @@ __device__ __forceinline__ void local_eight_rows_body(
   }
   float numerator[8][4]{};
   float maximum[2]{-CUDART_INF_F, -CUDART_INF_F}, denominator[2]{};
+  const bool aligned = !((reinterpret_cast<std::uintptr_t>(cache.key) |
+                          reinterpret_cast<std::uintptr_t>(cache.value)) & 7U);
   for (unsigned begin = first + grid_z * 32; begin <= last; begin += splits * 32) {
     const unsigned count = min(32U, last - begin + 1);
     bool nonfinite = false;
-    for (unsigned i = threadIdx.x * 8; i < 32 * D; i += kThreads * 8) {
+    if (Prefetch && begin + 32 <= base && aligned) {
+      // A complete committed FP8 tile: issue every row load before the first
+      // conversion so a thread's four tokens share one memory round trip.
+      const unsigned d = threadIdx.x % 32 * 8;
+      uint2 key_bytes[4], value_bytes[4];
+      float key_scales[4], value_scales[4];
+#pragma unroll
+      for (unsigned j = 0; j < 4; ++j) {
+        const auto record = std::size_t(head) * 1024 + (begin + threadIdx.x / 32 + j * 8) % 1024;
+        const auto* k = reinterpret_cast<const unsigned char*>(kv_storage::row(cache.key, record, D, cache.format));
+        const auto* v = reinterpret_cast<const unsigned char*>(kv_storage::row(cache.value, record, D, cache.format));
+        key_bytes[j] = __ldg(reinterpret_cast<const uint2*>(k + d));
+        value_bytes[j] = __ldg(reinterpret_cast<const uint2*>(v + d));
+        key_scales[j] = __ldg(reinterpret_cast<const float*>(k + D));
+        value_scales[j] = __ldg(reinterpret_cast<const float*>(v + D));
+      }
+#pragma unroll
+      for (unsigned j = 0; j < 4; ++j) {
+        const unsigned token = threadIdx.x / 32 + j * 8;
+        *reinterpret_cast<uint4*>(keys + token * Stride + d) = kv_storage::unpack_eight(key_bytes[j], key_scales[j]);
+        auto value = kv_storage::unpack_eight(value_bytes[j], value_scales[j]);
+        auto* words = reinterpret_cast<unsigned*>(&value);
+#pragma unroll
+        for (unsigned p = 0; p < 4; ++p) {
+          const bool bad_lo = (words[p] & 0x7f80U) == 0x7f80U;
+          const bool bad_hi = (words[p] & 0x7f800000U) == 0x7f800000U;
+          nonfinite |= bad_lo || bad_hi;
+          if (bad_lo) words[p] &= 0xffff0000U;
+          if (bad_hi) words[p] &= 0x0000ffffU;
+        }
+        *reinterpret_cast<uint4*>(values + token * Stride + d) = value;
+      }
+    } else for (unsigned i = threadIdx.x * 8; i < 32 * D; i += kThreads * 8) {
       const unsigned token = i / D, position = begin + token, d = i % D;
       uint4 key{}, value{};
       if (token < count) {
         key = position >= base ? load_eight(staged_key + (std::size_t(head) * rows + position - base) * D + d)
             : kv_storage::load_eight(kv_storage::row(cache.key,
                 std::size_t(head) * 1024 + position % 1024, D, cache.format), d, D, cache.format);
-        value = position >= base ? load_eight(staged_value + (std::size_t(position - base) * 16 + head) * D + d)
+        value = position >= base ? load_eight(staged_value + (std::size_t(position - base) * KvHeads + head) * D + d)
             : kv_storage::load_eight(kv_storage::row(cache.value,
                 std::size_t(head) * 1024 + position % 1024, D, cache.format), d, D, cache.format);
       }
@@ -967,7 +1061,7 @@ __device__ __forceinline__ void local_eight_rows_body(
             for (unsigned c = 0; c < 4; ++c) {
               const unsigned d = warp * 8 + n * 32 + (lane % 4) * 2 + c % 2;
               const BF16 value = position >= base
-                  ? staged_value[(std::size_t(position - base) * 16 + head) * D + d]
+                  ? staged_value[(std::size_t(position - base) * KvHeads + head) * D + d]
                   : kv_storage::load(kv_storage::row(cache.value, std::size_t(head) * 1024 + position % 1024, D, cache.format), d, D, cache.format);
               if ((__bfloat16_as_ushort(value) & 0x7f80U) == 0x7f80U)
                 numerator[n][c] = fmaf(__bfloat162float(probabilities[((c / 2) * 8 + lane / 4) * 32 + token]),
@@ -982,7 +1076,7 @@ __device__ __forceinline__ void local_eight_rows_body(
   if (warp >= 4 || row >= rows) return;
 #pragma unroll
   for (unsigned h = 0; h < 2; ++h) {
-    const std::size_t result = (std::size_t(row - first_row) * kHeads + head * 2 + h) * splits + grid_z;
+    const std::size_t result = (std::size_t(row - first_row) * Heads + head * 2 + h) * splits + grid_z;
 #pragma unroll
     for (unsigned n = 0; n < 8; ++n) {
       const unsigned d = warp * 8 + n * 32 + (lane % 4) * 2;
@@ -1069,23 +1163,39 @@ void check_launch() {
 
 // Launch parameters hold a bounded group of independent tiles. This avoids a
 // device descriptor upload and keeps CUDA graph capture allocation-free.
-constexpr unsigned kBatchTiles = 32;
+constexpr unsigned kBatchTiles = 128;
 struct AttentionTile {
   BatchInput input;
   unsigned first{}, count{}, splits{}, groups{}, end_blocks{}, end_rows{};
   float *partial{}, *maxima{}, *denominators{};
 };
-struct AttentionBatch { AttentionTile tiles[kBatchTiles]; };
+struct AttentionBatch { AttentionTile tiles[kBatchTiles]; unsigned count{}; };
+
+// The first used tile whose cumulative end exceeds block.
+template <unsigned AttentionTile::*End>
+__device__ __forceinline__ unsigned find_tile(const AttentionBatch& batch, unsigned block) {
+  unsigned low = 0, high = batch.count - 1;
+  while (low < high) {
+    const unsigned middle = (low + high) / 2;
+    if (block < batch.tiles[middle].*End) high = middle;
+    else low = middle + 1;
+  }
+  return low;
+}
 
 // A soft block target for the SM120 kernels: about 2.7 resident waves on the
-// 188-SM tuning GPU. Multirow global/local kernels permit one/two resident
-// CTAs per SM; single-row kernels permit two/four. Count only this launch's
-// tiles, and distribute splits in proportion to visible KV work. A lone tile
+// 188-SM tuning GPU per 32 tiles. Multirow global/local kernels permit one/two
+// resident CTAs per SM; single-row kernels permit two/four. Larger launches
+// scale the target, so tile groups share one tail instead of one each.
+// Distribute splits in proportion to visible KV work. A lone tile
 // retains its original split count. Scratch capacity is a separate hard limit.
+// single_budget overrides the block budget for one-row global tiles.
 bool plan_batch(AttentionBatch& batch, unsigned count, bool global,
-                void* scratch, std::size_t bytes, bool frozen = false, unsigned heads = kHeads) {
+                void* scratch, std::size_t bytes, bool frozen = false, unsigned heads = kHeads,
+                unsigned single_budget = 256) {
   const bool four_rows = batch.tiles[0].input.rows > 1;
-  const unsigned group_budget = (global ? 128 : 64) * (four_rows ? 1 : 2);
+  const unsigned group_budget = (four_rows ? (global ? 128 : 64) : (global ? single_budget : 128)) *
+      ((count + 31) / 32);
   const unsigned D = global ? 512 : 256;
   std::array<unsigned, kBatchTiles> visible{}, splits{};
   std::uint64_t work = 0;
@@ -1123,12 +1233,11 @@ bool plan_batch(AttentionBatch& batch, unsigned count, bool global,
   return true;
 }
 
-template<bool Global, bool Paged, bool FourRows, bool Frozen, bool Fp8>
+template<bool Global, bool Paged, bool FourRows, bool Frozen, bool Fp8, unsigned Heads>
 __global__ __launch_bounds__(kThreads, (Global && (FourRows || (Frozen && Fp8))) ? 1 : 2)
 void batched_partial_attention(const __grid_constant__ AttentionBatch batch,
                                const BF16* k_norm) {
-  unsigned index = 0;
-  while (blockIdx.y >= batch.tiles[index].end_blocks) ++index;
+  const unsigned index = find_tile<&AttentionTile::end_blocks>(batch, blockIdx.y);
   const auto& tile = batch.tiles[index];
   auto input = tile.input;
   input.cache.format = Fp8 ? kv_cache::Format::fp8 : kv_cache::Format::bf16;
@@ -1136,65 +1245,65 @@ void batched_partial_attention(const __grid_constant__ AttentionBatch batch,
   const auto group = block % tile.groups, split = block / tile.groups;
   static_assert(!Frozen || (Global && !FourRows));
   if constexpr (Global && FourRows)
-    global_four_rows_body<Paged>(input.query, input.staged_key, input.staged_value,
+    global_four_rows_body<Paged, Heads>(input.query, input.staged_key, input.staged_value,
         input.cache, k_norm, input.base_position, input.rows, tile.first, tile.splits,
         tile.partial, tile.maxima, tile.denominators, blockIdx.x, group, split);
   else if constexpr (FourRows)
-    local_eight_rows_body<Fp8>(input.query, input.staged_key, input.staged_value,
+    local_eight_rows_body<Fp8, Heads>(input.query, input.staged_key, input.staged_value,
         input.cache, input.base_position, input.rows, tile.first, tile.splits,
         tile.partial, tile.maxima, tile.denominators, blockIdx.x, group, split);
   else
-    partial_attention_body<Global, Paged, Frozen, Global && Frozen && Fp8>(input.query, input.staged_key, input.staged_value,
+    partial_attention_body<Global, Paged, Frozen, Global && Frozen && Fp8, Heads>(input.query, input.staged_key, input.staged_value,
         input.cache, k_norm, input.base_position, input.rows, tile.first, tile.splits,
         tile.partial, tile.maxima, tile.denominators, blockIdx.x, group, split);
 }
 
 template<unsigned D, unsigned Heads = kHeads>
 __global__ void batched_finalize_attention(const __grid_constant__ AttentionBatch batch) {
-  unsigned index = 0;
-  while (blockIdx.y >= batch.tiles[index].end_rows) ++index;
+  const unsigned index = find_tile<&AttentionTile::end_rows>(batch, blockIdx.y);
   const auto& tile = batch.tiles[index];
   const auto row = blockIdx.y - (index ? batch.tiles[index - 1].end_rows : 0);
   finalize_attention_body<D, Heads>(tile.partial, tile.maxima, tile.denominators,
       tile.first, tile.splits, tile.input.context, blockIdx.x, row);
 }
 
-template<bool Global, bool Paged, bool FourRows, bool Frozen, bool Fp8>
-void launch_batch_format(const AttentionBatch& batch, unsigned count,
+template<bool Global, bool Paged, bool FourRows, bool Frozen, bool Fp8, unsigned Heads>
+void launch_batch_format(AttentionBatch batch, unsigned count,
                          const BF16* k_norm, cudaStream_t stream) {
+  batch.count = count;
   constexpr auto shared = Global && FourRows
       ? (Fp8 ? kGlobalFp8SharedBytes : kGlobalSharedBytes)
       : Global && Frozen && Fp8 ? kCompactTileBytes : 0;
   if constexpr (shared) {
     static const auto status = cudaFuncSetAttribute(
-        batched_partial_attention<Global, Paged, FourRows, Frozen, Fp8>,
+        batched_partial_attention<Global, Paged, FourRows, Frozen, Fp8, Heads>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
     if (status != cudaSuccess)
       throw std::runtime_error(std::string("MTP batched shared attention: ") + cudaGetErrorString(status));
   }
   const auto& last = batch.tiles[count - 1];
-  batched_partial_attention<Global, Paged, FourRows, Frozen, Fp8>
-      <<<dim3(Global ? 4 : 16, last.end_blocks), kThreads, shared, stream>>>(batch, k_norm);
+  batched_partial_attention<Global, Paged, FourRows, Frozen, Fp8, Heads>
+      <<<dim3(Global ? Heads / 8 : Heads / 2, last.end_blocks), kThreads, shared, stream>>>(batch, k_norm);
   check_launch();
-  batched_finalize_attention<Global ? 512 : 256>
-      <<<dim3(kHeads, last.end_rows), kThreads, 0, stream>>>(batch);
+  batched_finalize_attention<Global ? 512 : 256, Heads>
+      <<<dim3(Heads, last.end_rows), kThreads, 0, stream>>>(batch);
   check_launch();
 }
 
-template<bool Global, bool Paged, bool FourRows, bool Frozen = false>
+template<bool Global, bool Paged, bool FourRows, bool Frozen = false, unsigned Heads = kHeads>
 void launch_batch(const AttentionBatch& batch, unsigned count,
                   const BF16* k_norm, cudaStream_t stream) {
   if (batch.tiles[0].input.cache.format == kv_cache::Format::fp8)
-    launch_batch_format<Global, Paged, FourRows, Frozen, true>(batch, count, k_norm, stream);
+    launch_batch_format<Global, Paged, FourRows, Frozen, true, Heads>(batch, count, k_norm, stream);
   else
-    launch_batch_format<Global, Paged, FourRows, Frozen, false>(batch, count, k_norm, stream);
+    launch_batch_format<Global, Paged, FourRows, Frozen, false, Heads>(batch, count, k_norm, stream);
 }
 
 #include "fp8_attention.cuh"
 }  // namespace
 
 std::size_t scratch_bytes(std::uint32_t rows, std::uint32_t context) {
-  if (!rows || rows > mtp_target::kMaxDepth + 1 || !context ||
+  if (!rows || rows > mtp_target::kMaxVerifierRows || !context ||
       context > kMaxContext)
     throw std::invalid_argument("MTP attention scratch geometry outside capacity");
   return bytes_for(rows, splits_for(context), 512);
@@ -1203,11 +1312,11 @@ std::size_t scratch_bytes(std::uint32_t rows, std::uint32_t context) {
 static unsigned checked_splits(const BF16* query, const BF16* staged_key, const BF16* staged_value,
          const Cache& cache, const BF16* k_norm, std::uint32_t base,
          std::uint32_t rows, gemma4_31b::AttentionKind kind, BF16* context,
-         void* scratch, std::size_t bytes, bool frozen, unsigned heads = kHeads, unsigned max_rows = mtp_target::kMaxDepth + 1) {
+         void* scratch, std::size_t bytes, bool frozen, unsigned heads = kHeads) {
   const bool global = kind == gemma4_31b::AttentionKind::global;
   if ((kind != gemma4_31b::AttentionKind::local && !global) || !query ||
       (!frozen && (!staged_key || !staged_value)) || !context || !scratch || !rows ||
-      rows > max_rows ||
+      rows > mtp_target::kMaxVerifierRows ||
       std::uint64_t(base) + (frozen ? 0 : rows) > kMaxContext ||
       (frozen && (!base || rows != 1)))
     throw std::invalid_argument("MTP attention inputs outside capacity");
@@ -1291,8 +1400,7 @@ namespace {
 template<unsigned Heads, bool Global, bool Paged, bool Frozen = true>
 __global__ __launch_bounds__(kThreads, 2) void single_row_batch_partial(
     const __grid_constant__ AttentionBatch batch, const BF16* norm) {
-  unsigned index = 0;
-  while (blockIdx.y >= batch.tiles[index].end_blocks) ++index;
+  const unsigned index = find_tile<&AttentionTile::end_blocks>(batch, blockIdx.y);
   const auto& tile = batch.tiles[index];
   const unsigned split = blockIdx.y - (index ? batch.tiles[index - 1].end_blocks : 0);
   const auto& input = tile.input;
@@ -1303,8 +1411,9 @@ __global__ __launch_bounds__(kThreads, 2) void single_row_batch_partial(
 }
 
 template<unsigned Heads, bool Global, bool Paged, bool Frozen = true>
-void launch_single_row_batch(const AttentionBatch& batch, unsigned count,
+void launch_single_row_batch(AttentionBatch batch, unsigned count,
                          const BF16* norm, cudaStream_t stream) {
+  batch.count = count;
   single_row_batch_partial<Heads, Global, Paged, Frozen>
       <<<dim3(Global ? Heads / 8 : Heads / 2, batch.tiles[count - 1].end_blocks),
          kThreads, 0, stream>>>(batch, norm);
@@ -1314,35 +1423,63 @@ void launch_single_row_batch(const AttentionBatch& batch, unsigned count,
   check_launch();
 }
 
+// Local single-row attention: one 32-key tile per split.
 template<unsigned Heads, bool Frozen = true>
 void fixed_split_batch(const std::vector<BatchInput>& inputs, const BF16* norm,
-                  bool global, void* scratch, std::size_t bytes, cudaStream_t stream) {
+                       void* scratch, std::size_t bytes, cudaStream_t stream) {
   AttentionBatch batch{};
   unsigned count = 0, blocks = 0;
   std::size_t used = 0;
-  bool paged = false;
   const auto flush = [&] {
     if (!count) return;
-    if (!global) launch_single_row_batch<Heads, false, false, Frozen>(batch, count, norm, stream);
-    else if (paged) launch_single_row_batch<Heads, true, true, Frozen>(batch, count, norm, stream);
-    else launch_single_row_batch<Heads, true, false, Frozen>(batch, count, norm, stream);
+    launch_single_row_batch<Heads, false, false, Frozen>(batch, count, norm, stream);
     count = blocks = 0;
     used = 0;
   };
-  const unsigned D = global ? 512 : 256;
   for (const auto& input : inputs) {
-    const auto splits = default_splits(input.base_position, 1, global, Frozen);
-    const auto needed = bytes_for(1, splits, D, Heads);
-    if (count == kBatchTiles || needed > bytes - used ||
-        (count && global && paged != bool(input.cache.page_pool))) flush();
-    paged = bool(input.cache.page_pool);
+    const auto splits = default_splits(input.base_position, 1, false, Frozen);
+    const auto needed = bytes_for(1, splits, 256, Heads);
+    if (count == kBatchTiles || needed > bytes - used) flush();
     auto* partial = reinterpret_cast<float*>(static_cast<unsigned char*>(scratch) + used);
-    auto* maxima = partial + std::size_t(Heads) * splits * D;
+    auto* maxima = partial + std::size_t(Heads) * splits * 256;
     batch.tiles[count] = {input, 0, 1, splits, 1, blocks + splits, count + 1,
         partial, maxima, maxima + std::size_t(Heads) * splits};
     ++count;
     blocks += splits;
     used += needed;
+  }
+  flush();
+}
+
+// Frozen global prefixes share one budgeted launch. FP8 caches use the
+// cp.async.bulk-buffered body, overlapping the next KV tile with tensor work.
+template<unsigned Heads>
+void frozen_global_batch(const std::vector<BatchInput>& inputs, const BF16* k_norm,
+                         void* scratch, std::size_t bytes, cudaStream_t stream) {
+  AttentionBatch batch{};
+  unsigned count = 0;
+  bool paged = false;
+  const auto flush = [&] {
+    if (!count) return;
+    if (paged) launch_batch<true, true, false, true, Heads>(batch, count, k_norm, stream);
+    else launch_batch<true, false, false, true, Heads>(batch, count, k_norm, stream);
+    count = 0;
+  };
+  for (const auto& input : inputs) {
+    if (count == kBatchTiles ||
+        (count && (paged != bool(input.cache.page_pool) ||
+                   batch.tiles[0].input.cache.format != input.cache.format)))
+      flush();
+    paged = bool(input.cache.page_pool);
+    const AttentionTile tile{input, 0, 1, 0, 1};
+    batch.tiles[count] = tile;
+    if (!plan_batch(batch, count + 1, true, scratch, bytes, true, Heads)) {
+      flush();
+      batch.tiles[0] = tile;
+      if (!plan_batch(batch, 1, true, scratch, bytes, true, Heads))
+        throw std::logic_error("validated frozen global attention tile does not fit scratch");
+    }
+    ++count;
   }
   flush();
 }
@@ -1360,8 +1497,10 @@ void run_frozen_prefix_batch(unsigned heads, const std::vector<BatchInput>& inpu
         input.base_position, input.rows, kind, input.context, scratch, bytes, true, heads);
   }
   const bool global = kind == gemma4_31b::AttentionKind::global;
-  if (heads == 16) fixed_split_batch<16>(inputs, norm, global, scratch, bytes, stream);
-  else fixed_split_batch<32>(inputs, norm, global, scratch, bytes, stream);
+  if (global && heads == 16) frozen_global_batch<16>(inputs, norm, scratch, bytes, stream);
+  else if (global) frozen_global_batch<32>(inputs, norm, scratch, bytes, stream);
+  else if (heads == 16) fixed_split_batch<16>(inputs, norm, scratch, bytes, stream);
+  else fixed_split_batch<32>(inputs, norm, scratch, bytes, stream);
 }
 
 void run_decode_batch(unsigned heads, const std::vector<BatchInput>& inputs,
@@ -1382,7 +1521,7 @@ void run_decode_batch(unsigned heads, const std::vector<BatchInput>& inputs,
     if (!global) {
       // Keep each local CTA to one 32-key tile. Larger tiles serialize the
       // scalar local P*V loop and lose the benefit of coalescing requests.
-      fixed_split_batch<Heads, false>(inputs, norm, false, scratch, bytes, stream);
+      fixed_split_batch<Heads, false>(inputs, norm, scratch, bytes, stream);
       return;
     }
     AttentionBatch batch{};
@@ -1394,15 +1533,18 @@ void run_decode_batch(unsigned heads, const std::vector<BatchInput>& inputs,
       else launch_single_row_batch<Heads, true, false, false>(batch, count, norm, stream);
       count = 0;
     };
+    // 512 blocks per launch fills the two-CTA/SM global decode kernel; 256
+    // left B32 MTP0 near 30% of DRAM bandwidth.
+    constexpr unsigned budget = 512;
     for (const auto& input : inputs) {
       if (count == kBatchTiles || (count && paged != bool(input.cache.page_pool))) flush();
       paged = bool(input.cache.page_pool);
       const AttentionTile tile{input, 0, 1, 0, 1};
       batch.tiles[count] = tile;
-      if (!plan_batch(batch, count + 1, global, scratch, bytes, false, Heads)) {
+      if (!plan_batch(batch, count + 1, global, scratch, bytes, false, Heads, budget)) {
         flush();
         batch.tiles[0] = tile;
-        if (!plan_batch(batch, 1, global, scratch, bytes, false, Heads))
+        if (!plan_batch(batch, 1, global, scratch, bytes, false, Heads, budget))
           throw std::logic_error("Validated decode attention tile does not fit scratch");
       }
       ++count;
@@ -1422,7 +1564,7 @@ static void fp8_batch(const std::vector<BatchInput>& inputs, const BF16* k_norm,
     if (i.local_image && (Heads != 16 || frozen || kind != gemma4_31b::AttentionKind::local || i.rows > 1120))
       throw std::invalid_argument("FP8 image attention requires a complete 26B local image span");
     checked_splits(i.query, i.staged_key, i.staged_value, i.cache, k_norm,
-        i.base_position, i.rows, kind, i.context, scratch, bytes, frozen, Heads, Heads == 16 ? 4096 : 1280);
+        i.base_position, i.rows, kind, i.context, scratch, bytes, frozen, Heads);
   }
   const bool global = kind == gemma4_31b::AttentionKind::global;
   AttentionBatch batch{};
@@ -1462,7 +1604,7 @@ static void fp8_batch(const std::vector<BatchInput>& inputs, const BF16* k_norm,
 }
 
 std::size_t fp8_scratch_bytes(unsigned heads, std::uint32_t rows, std::uint32_t context) {
-  if ((heads != 16 && heads != 32) || !rows || rows > (heads == 16 ? 4096U : 1280U) ||
+  if ((heads != 16 && heads != 32) || !rows || rows > mtp_target::kMaxVerifierRows ||
       !context || context > kMaxContext)
     throw std::invalid_argument("FP8 attention scratch geometry outside capacity");
   return std::max(bytes_for(rows, splits_for(context), 512, heads),
@@ -1553,20 +1695,10 @@ void run(const BF16* query, const BF16* staged_key, const BF16* staged_value,
            context, scratch, bytes, stream, false);
 }
 
-void run_batch(const std::vector<BatchInput>& inputs, const BF16* k_norm,
-               gemma4_31b::AttentionKind kind, void* scratch,
-               std::size_t bytes, cudaStream_t stream) {
-  if (inputs.empty()) throw std::invalid_argument("MTP attention batch is empty");
-  if (inputs.size() == 1) {
-    const auto& i = inputs.front();
-    run(i.query, i.staged_key, i.staged_value, i.cache, k_norm, i.base_position,
-         i.rows, kind, i.context, scratch, bytes, stream);
-    return;
-  }
-  // Validate before enqueuing a batch; each tile must fit on its own.
-  for (const auto& i : inputs)
-    checked_splits(i.query, i.staged_key, i.staged_value, i.cache, k_norm,
-                    i.base_position, i.rows, kind, i.context, scratch, bytes, false);
+template<unsigned Heads>
+static void bf16_batch(const std::vector<BatchInput>& inputs, const BF16* k_norm,
+                       gemma4_31b::AttentionKind kind, void* scratch,
+                       std::size_t bytes, cudaStream_t stream) {
   const bool global = kind == gemma4_31b::AttentionKind::global;
   AttentionBatch batch{};
   unsigned count = 0;
@@ -1575,15 +1707,15 @@ void run_batch(const std::vector<BatchInput>& inputs, const BF16* k_norm,
     if (!count) return;
     if (global) {
       if (paged) {
-        if (four_rows) launch_batch<true, true, true>(batch, count, k_norm, stream);
-        else launch_batch<true, true, false>(batch, count, k_norm, stream);
+        if (four_rows) launch_batch<true, true, true, false, Heads>(batch, count, k_norm, stream);
+        else launch_batch<true, true, false, false, Heads>(batch, count, k_norm, stream);
       } else {
-        if (four_rows) launch_batch<true, false, true>(batch, count, k_norm, stream);
-        else launch_batch<true, false, false>(batch, count, k_norm, stream);
+        if (four_rows) launch_batch<true, false, true, false, Heads>(batch, count, k_norm, stream);
+        else launch_batch<true, false, false, false, Heads>(batch, count, k_norm, stream);
       }
     } else {
-      if (four_rows) launch_batch<false, false, true>(batch, count, nullptr, stream);
-      else launch_batch<false, false, false>(batch, count, nullptr, stream);
+      if (four_rows) launch_batch<false, false, true, false, Heads>(batch, count, nullptr, stream);
+      else launch_batch<false, false, false, false, Heads>(batch, count, nullptr, stream);
     }
     count = 0;
   };
@@ -1605,10 +1737,10 @@ void run_batch(const std::vector<BatchInput>& inputs, const BF16* k_norm,
         const auto groups = four_rows ? (tile_rows + group_rows - 1) / group_rows : tile_rows;
         const AttentionTile tile{i, first, tile_rows, 0, groups};
         batch.tiles[count] = tile;
-        if (!plan_batch(batch, count + 1, global, scratch, bytes)) {
+        if (!plan_batch(batch, count + 1, global, scratch, bytes, false, Heads)) {
           flush();
           batch.tiles[0] = tile;
-          if (!plan_batch(batch, 1, global, scratch, bytes))
+          if (!plan_batch(batch, 1, global, scratch, bytes, false, Heads))
             throw std::logic_error("validated MTP attention tile does not fit scratch");
         }
         ++count;
@@ -1616,6 +1748,25 @@ void run_batch(const std::vector<BatchInput>& inputs, const BF16* k_norm,
     }
     flush();
   }
+}
+
+void run_batch(unsigned heads, const std::vector<BatchInput>& inputs, const BF16* k_norm,
+               gemma4_31b::AttentionKind kind, void* scratch,
+               std::size_t bytes, cudaStream_t stream) {
+  if (inputs.empty()) throw std::invalid_argument("MTP attention batch is empty");
+  if (heads != 16 && heads != 32) throw std::invalid_argument("MTP attention invalid query head count");
+  if (heads == 32 && inputs.size() == 1) {
+    const auto& i = inputs.front();
+    run(i.query, i.staged_key, i.staged_value, i.cache, k_norm, i.base_position,
+         i.rows, kind, i.context, scratch, bytes, stream);
+    return;
+  }
+  // Validate before enqueuing a batch; each tile must fit on its own.
+  for (const auto& i : inputs)
+    checked_splits(i.query, i.staged_key, i.staged_value, i.cache, k_norm,
+                    i.base_position, i.rows, kind, i.context, scratch, bytes, false, heads);
+  if (heads == 16) bf16_batch<16>(inputs, k_norm, kind, scratch, bytes, stream);
+  else bf16_batch<32>(inputs, k_norm, kind, scratch, bytes, stream);
 }
 
 void run_frozen_global_batch(const std::vector<BatchInput>& inputs,
@@ -1635,36 +1786,7 @@ void run_frozen_global_batch(const std::vector<BatchInput>& inputs,
                    input.cache, k_norm, input.base_position, input.rows,
                    gemma4_31b::AttentionKind::global, input.context,
                    scratch, bytes, true);
-
-  AttentionBatch batch{};
-  unsigned count = 0;
-  bool paged = false;
-  const auto flush = [&] {
-    if (!count) return;
-    if (paged)
-      launch_batch<true, true, false, true>(batch, count, k_norm, stream);
-    else
-      launch_batch<true, false, false, true>(batch, count, k_norm, stream);
-    count = 0;
-  };
-  for (const auto& input : inputs) {
-    if (count == kBatchTiles ||
-        (count && (paged != bool(input.cache.page_pool) ||
-                   batch.tiles[0].input.cache.format != input.cache.format)))
-      flush();
-    paged = bool(input.cache.page_pool);
-    const AttentionTile tile{input, 0, 1, 0, 1};
-    batch.tiles[count] = tile;
-    if (!plan_batch(batch, count + 1, true, scratch, bytes, true)) {
-      flush();
-      batch.tiles[0] = tile;
-      if (!plan_batch(batch, 1, true, scratch, bytes, true))
-        throw std::logic_error(
-            "validated frozen global attention tile does not fit scratch");
-    }
-    ++count;
-  }
-  flush();
+  frozen_global_batch<kHeads>(inputs, k_norm, scratch, bytes, stream);
 }
 
 void run_frozen_global(const BF16* query, const Cache& cache, const BF16* k_norm,

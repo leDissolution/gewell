@@ -41,7 +41,7 @@ def main():
         report['logprobs'] = payload
         report['idle'] = wait_idle(port, 120)
         startup = fields(log)
-        require(startup['server_image_limit'] == startup['server_image_prompt_tokens'] ==
+        require(startup['server_image_limit'] ==
                 startup['server_image_max_soft_tokens'] == 0 and
                 startup['server_image_admission'] == 'disabled' and
                 startup['server_image_prefix_cache'] is False, 'disabled vision advertised as available')

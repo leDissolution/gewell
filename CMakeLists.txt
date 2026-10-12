@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(gewell VERSION 0.1.9 LANGUAGES CXX)
+project(gewell VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -418,7 +418,7 @@ if(BUILD_TESTING)
   endforeach()
   add_executable(gewell_teacher_replay_benchmark EXCLUDE_FROM_ALL tests/teacher_replay_benchmark.cu)
   gewell_cuda_target(gewell_teacher_replay_benchmark)
-  target_link_libraries(gewell_teacher_replay_benchmark PRIVATE gewell_gemma4_31b_sm120)
+  target_link_libraries(gewell_teacher_replay_benchmark PRIVATE gewell_gemma4_31b_sm120 gewell_gemma4_26b_a4b_sm120)
 endif()
 
 # Local research targets are omitted from the public source export.

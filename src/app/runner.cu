@@ -959,10 +959,12 @@ int run_generate(const std::string& artifact_path,
                  const std::string& logits_output_path,
                  const std::string& qdq_mask_path,
                  GenerationSettings settings) {
-  const bool is_26b = artifact_model(artifact_path) == ModelKind::gemma4_26b_a4b;
+  const auto selected_model = artifact_model(artifact_path);
+  const bool is_26b = selected_model == ModelKind::gemma4_26b_a4b;
+  resolve_prefill_caps(selected_model, settings.prefill_chunk_tokens, settings.prefill_batch_tokens);
   settings.mtp_depth = effective_mtp_depth(settings.mtp_depth, settings.assistant_path);
   if (settings.mtp_depth > mtp_target::kMaxDepth)
-    fail("MTP settings", "depth must be 0..1279");
+    fail("MTP settings", "depth exceeds the verifier row limit");
   if (!std::isfinite(settings.temperature) || settings.temperature < 0 ||
       !std::isfinite(settings.top_p) || settings.top_p < 0 || settings.top_p > 1 ||
       settings.top_k > model::kVocabSize)
@@ -1052,11 +1054,13 @@ int run_caption(const std::string& artifact_path,
                 const std::string& output_path,
                 const std::string& logits_output_path,
                 GenerationSettings settings) {
-  const bool is_26b = artifact_model(artifact_path) == ModelKind::gemma4_26b_a4b;
+  const auto selected_model = artifact_model(artifact_path);
+  const bool is_26b = selected_model == ModelKind::gemma4_26b_a4b;
+  resolve_prefill_caps(selected_model, settings.prefill_chunk_tokens, settings.prefill_batch_tokens);
   if (settings.vision_path.empty()) fail("caption", "image input requires --vision PATH");
   settings.mtp_depth = effective_mtp_depth(settings.mtp_depth, settings.assistant_path);
   if (settings.mtp_depth > mtp_target::kMaxDepth)
-    fail("MTP settings", "depth must be 0..1279");
+    fail("MTP settings", "depth exceeds the verifier row limit");
   if (!std::isfinite(settings.temperature) || settings.temperature < 0 ||
       !std::isfinite(settings.top_p) || settings.top_p < 0 || settings.top_p > 1 ||
       settings.top_k > model::kVocabSize)
@@ -1511,6 +1515,7 @@ int run_generate_batch(const std::string& artifact_path, const std::string& requ
   auto events = read_batch_events(events_path, requests);
   const auto selected_model = artifact_model(artifact_path);
   const bool is_26b = selected_model == ModelKind::gemma4_26b_a4b;
+  resolve_prefill_caps(selected_model, prefill_chunk_tokens, prefill_batch_tokens);
   BatchLimits limits;
   limits.capacity = std::min<std::uint32_t>(max_batch, requests.size());
   limits.kv_bytes = kv_cache_gpu_mib * kv_cache::kMib;
@@ -1539,8 +1544,8 @@ int run_generate_batch(const std::string& artifact_path, const std::string& requ
     limits.captures |= request.capture_logits;
   }
   if (mtp_depth > mtp_target::kMaxDepth ||
-      (mtp_depth && std::uint64_t(limits.capacity) * (mtp_depth + 1) > mtp_target::kMaxDepth + 1))
-    fail("batch MTP", "batch size times (depth + 1) must not exceed 1280 verifier rows");
+      (mtp_depth && std::uint64_t(limits.capacity) * (mtp_depth + 1) > mtp_target::kMaxVerifierRows))
+    fail("batch MTP", "batch size times (depth + 1) exceeds the verifier row limit");
   const auto staging_bytes = mtp_depth
       ? limits.capacity * (is_26b ? gemma4_26b_a4b::sm120::mtp_staging_bytes(mtp_depth + 1)
                                   : mtp_target::Verifier::staging_bytes(mtp_depth + 1)) : 0;
@@ -1689,7 +1694,7 @@ BatchLimits live_batch_limits(std::uint32_t max_batch, const RuntimeSettings& se
   if (!max_connections || max_connections > 256 || !max_batch || max_batch > std::min<std::size_t>(max_connections, kMaxBatchRows) ||
       !kv_cache_gpu_mib || kv_cache_gpu_mib > std::numeric_limits<std::size_t>::max() / kv_cache::kMib ||
       mtp_depth > mtp_target::kMaxDepth || settings.mtp_min_depth > mtp_depth ||
-      (mtp_depth && std::uint64_t(max_batch) * (mtp_depth + 1) > mtp_target::kMaxDepth + 1))
+      (mtp_depth && std::uint64_t(max_batch) * (mtp_depth + 1) > mtp_target::kMaxVerifierRows))
     fail("batch server", "invalid batch, depth, or GPU budget");
   BatchLimits limits;
   limits.capacity = max_batch;
@@ -1744,6 +1749,7 @@ int run_http_server(const std::string& model_directory, std::uint32_t max_batch,
   if (!settings.mtp_depth) settings.mtp_min_depth = 0;
   const auto selected_model = serving_model(model_directory);
   const bool is_26b = selected_model == ModelKind::gemma4_26b_a4b;
+  resolve_prefill_caps(selected_model, settings.prefill_chunk_tokens, settings.prefill_batch_tokens);
   auto limits = live_batch_limits(max_batch, settings, http_settings.max_connections, selected_model);
   limits.captures = false;
   limits.logprobs = true;
@@ -1928,7 +1934,6 @@ int run_http_server(const std::string& model_directory, std::uint32_t max_batch,
   console::field("server_socket_timeout_seconds", http_settings.socket_timeout_seconds);
   const bool image_enabled = !settings.vision_path.empty();
   console::field("server_image_limit", image_enabled ? 1 : 0);
-  console::field("server_image_prompt_tokens", image_enabled ? kMultimodalChunkTokens : 0);
   console::field("server_image_max_soft_tokens", image_enabled ? settings.image_max_soft_tokens : 0);
   console::field("server_image_admission", image_enabled ? "packed_prefill" : "disabled");
   console::field("server_image_prefix_cache", image_enabled);

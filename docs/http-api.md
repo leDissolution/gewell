@@ -198,8 +198,8 @@ uses the selected token budget. `"low"` and `"high"` are unsupported.
 Larger budgets retain more spatial detail and increase processing time, prompt
 length, and memory use. Aspect-ratio-preserving resizing can produce fewer
 tokens than the selected maximum. For example, a square image uses 256 image
-tokens at budget 280 and 1089 at budget 1120. The 1280-row execution capacity
-is not an image-budget option.
+tokens at budget 280 and 1089 at budget 1120. Prefill chunk settings do not
+affect image budgets.
 
 The server decodes and prepares images natively. Body, pixel, tensor, and GPU
 capacity limits apply. Prepared tensors cost about 7.4 MiB per image at 280
@@ -208,8 +208,8 @@ and 29.6 MiB at 1120, charged alongside encoded bodies against
 raise it when serving many concurrent large images. The server retains one GPU
 vision workspace sized for the largest image processed: up to about 112 MiB
 at 280 or 449 MiB at 1120, including uploads and the tower's output. Packed
-prefill uses a separate image-feature buffer: up to 21 MiB with the default
-`--prefill-batch-tokens 2048`, or 42 MiB at the maximum 4096. These buffers
+prefill uses a separate image-feature buffer: up to 21 MiB with the 31B default
+`--prefill-batch-tokens 2048`, or 42 MiB at the 31B maximum 4096. These buffers
 grow as needed and remain until shutdown; they need room alongside model
 weights, text executor scratch and the configured KV cache.
 

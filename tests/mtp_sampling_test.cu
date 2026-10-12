@@ -767,7 +767,8 @@ void verification_cases(bool compact = false) {
   expect(result.output_count == 2 && result.accepted_drafts == 1 &&
              greedy.output.read(2) == std::vector<std::uint32_t>({0, 1}),
          "greedy one-hot verification differs from first-mismatch behavior");
-  std::cout << "mtp_verification: depths_0_1_3_5_8_17_1279_and_each_rejection_ok\n";
+  std::cout << "mtp_verification: depths_0_1_3_5_8_17_" << mtp::kMaxDraftTokens
+            << "_and_each_rejection_ok\n";
 }
 
 void masked_verification_cases() {
@@ -1150,6 +1151,102 @@ void compact_batch_tests() {
   std::cout << "mtp_compact_batch: exact_rows_mixed_settings_masks_errors_guards_capture_boundary_ok\n";
 }
 
+// Batched compact sampling and verification must match independent serial
+// calls exactly, across launch chunks, mixed depths/sizes and sticky errors.
+void compact_sample_verify_batch_test() {
+  constexpr unsigned count = 40, vocabulary = 1000, max_depth = 4,
+                     stride = mtp::kMaxCompactTopK, outputs = max_depth + 1;
+  constexpr unsigned rows = max_depth + 1;
+  std::vector<mtp::TokenProbability> target(count * rows * stride), draft(count * max_depth * stride);
+  std::vector<std::uint32_t> ids(count * max_depth);
+  std::vector<float> uniforms(count * (2 * max_depth + 1));
+  std::vector<unsigned> depths(count), sizes(count);
+  for (unsigned r = 0; r < count; ++r) {
+    depths[r] = r % rows;
+    sizes[r] = r % 2 ? 40 : 256;
+    const auto fill = [&](mtp::TokenProbability* row, unsigned index) {
+      double total = 0;
+      for (unsigned k = 0; k < sizes[r]; ++k) total += 1 + (k * 31 + r * 17 + index * 13) % 11;
+      for (unsigned k = 0; k < sizes[r]; ++k)
+        row[k] = {k * 3 + r % 3, float((1 + (k * 31 + r * 17 + index * 13) % 11) / total)};
+    };
+    // Rows of one sequence are packed at the compact row size.
+    for (unsigned row = 0; row <= depths[r]; ++row)
+      fill(target.data() + r * rows * stride + row * sizes[r], row);
+    for (unsigned row = 0; row < depths[r]; ++row) {
+      fill(draft.data() + r * max_depth * stride + row * sizes[r], row + 7);
+      ids[r * max_depth + row] = ((r + row * 5) % sizes[r]) * 3 + r % 3;
+    }
+    for (unsigned u = 0; u < 2 * max_depth + 1; ++u)
+      uniforms[r * (2 * max_depth + 1) + u] = float((r * 37 + u * 101) % 1000) / 1000;
+  }
+  ids[7 * max_depth] = vocabulary;  // invalid draft token
+  Device<mtp::TokenProbability> target_device(target.size()), draft_device(draft.size());
+  Device<std::uint32_t> ids_device(ids.size());
+  Device<float> uniforms_device(uniforms.size());
+  target_device.put(target); draft_device.put(draft);
+  ids_device.put(ids); uniforms_device.put(uniforms);
+  std::vector<mtp::Status> initial(count, mtp::Status::success);
+  initial[5] = mtp::Status::invalid_uniform;  // sticky error
+  struct Run {
+    Device<std::uint32_t> output{count * outputs};
+    Device<mtp::Result> result{count};
+    Device<mtp::Status> status{count};
+  } serial, batched;
+  const auto uniform = [&](unsigned r) {
+    return uniforms_device.get() + r * (2 * max_depth + 1);
+  };
+  for (auto* run : {&serial, &batched}) {
+    run->status.put(initial);
+    run->output.put(std::vector<std::uint32_t>(count * outputs, UINT32_MAX));
+  }
+  std::vector<mtp::CompactSampleInput> samples;
+  std::vector<mtp::CompactVerificationInput> verifications;
+  for (unsigned r = 0; r < count; ++r) {
+    mtp::sample_compact_distribution(draft_device.get() + r * max_depth * stride, sizes[r],
+        vocabulary, uniform(r), serial.output.get() + r * outputs, serial.status.get() + r);
+    samples.push_back({draft_device.get() + r * max_depth * stride, sizes[r], uniform(r),
+        batched.output.get() + r * outputs, batched.status.get() + r});
+  }
+  mtp::sample_compact_distributions(samples, vocabulary);
+  auto expected = serial.output.read(count * outputs);
+  const auto sampled_status = serial.status.read(count);
+  for (unsigned r = 0; r < count; ++r)
+    if (sampled_status[r] != mtp::Status::success) expected[r * outputs] = 0;
+  expect(batched.output.read(count * outputs) == expected &&
+             batched.status.read(count) == sampled_status,
+         "batched compact samples differ from serial rows");
+  expect(expected[5 * outputs] == 0, "batched compact sample did not guard failed row");
+  for (auto* run : {&serial, &batched}) {
+    run->status.put(initial);
+    run->output.put(std::vector<std::uint32_t>(count * outputs, UINT32_MAX));
+  }
+  for (unsigned r = 0; r < count; ++r) {
+    const auto depth = depths[r];
+    mtp::verify_compact_sequence(target_device.get() + r * rows * stride,
+        draft_device.get() + r * max_depth * stride, ids_device.get() + r * max_depth,
+        depth, sizes[r], vocabulary, uniform(r) + depth, uniform(r) + 2 * depth,
+        serial.output.get() + r * outputs, serial.result.get() + r, serial.status.get() + r);
+    verifications.push_back({target_device.get() + r * rows * stride,
+        draft_device.get() + r * max_depth * stride, ids_device.get() + r * max_depth,
+        depth, sizes[r], uniform(r) + depth, uniform(r) + 2 * depth,
+        batched.output.get() + r * outputs, batched.result.get() + r, batched.status.get() + r});
+  }
+  mtp::verify_compact_sequences(verifications, vocabulary);
+  const auto serial_results = serial.result.read(count), batched_results = batched.result.read(count);
+  expect(std::memcmp(serial_results.data(), batched_results.data(),
+                     count * sizeof(mtp::Result)) == 0 &&
+             serial.output.read(count * outputs) == batched.output.read(count * outputs) &&
+             serial.status.read(count) == batched.status.read(count),
+         "batched compact verification differs from serial sequences");
+  const auto statuses = batched.status.read(count);
+  expect(statuses[5] == mtp::Status::invalid_uniform &&
+             statuses[7] == mtp::Status::invalid_draft_token &&
+             std::count(statuses.begin(), statuses.end(), mtp::Status::success) == count - 2,
+         "batched compact verification error isolation failed");
+  std::cout << "mtp_compact_sample_verify_batch: exact_chunks_mixed_errors_ok\n";
+}
+
 void compact_disjoint_support_test() {
   Fixture fixture(100);
   Device<mtp::TokenProbability> p(6), q(3);
@@ -1427,6 +1524,7 @@ int main(int argc, char** argv) {
     compact_distribution_tests();
     compact_batch_tests();
     compact_disjoint_support_test();
+    compact_sample_verify_batch_test();
     verification_cases(true);
     invalid_data_cases(true);
     sequence_distribution_test(true);

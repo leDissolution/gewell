@@ -48,8 +48,7 @@ void fp8_partial_attention(const __grid_constant__ AttentionBatch batch,
   __shared__ float qs[Queries], ks[32], vs[32], ps[Queries], scores[Queries * 32];
   __shared__ float maximum[Queries], denominator[Queries], rescale[Queries];
   __shared__ unsigned bad_key[32], bad_query[Queries];
-  unsigned index = 0;
-  while (blockIdx.y >= batch.tiles[index].end_blocks) ++index;
+  const unsigned index = find_tile<&AttentionTile::end_blocks>(batch, blockIdx.y);
   const auto& tile = batch.tiles[index];
   const auto& input = tile.input;
   const auto block = blockIdx.y - (index ? batch.tiles[index - 1].end_blocks : 0);
@@ -254,8 +253,9 @@ void fp8_partial_attention(const __grid_constant__ AttentionBatch batch,
 }
 
 template<unsigned QueryHeads, bool Global, bool Paged, bool Frozen>
-void launch_fp8_attention(const AttentionBatch& batch, unsigned count,
+void launch_fp8_attention(AttentionBatch batch, unsigned count,
                            const BF16* k_norm, cudaStream_t stream) {
+  batch.count = count;
   const auto& last = batch.tiles[count - 1];
   constexpr auto shared = fp8_shared_bytes(Global, Frozen);
   if constexpr (Global && !Frozen) {

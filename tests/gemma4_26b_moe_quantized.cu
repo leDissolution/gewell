@@ -1,4 +1,5 @@
 #include "models/gemma4/26b_a4b/sm120/moe.cuh"
+#include "bf16_activation.cuh"
 #include <cuda_fp8.h>
 #include <cuda_fp4.h>
 #include <map>
@@ -39,6 +40,10 @@ __global__ void reference_input(const B* input, float* output, unsigned n, float
 __global__ void reference_weight(const void* input, float* output, unsigned n, bool fp8) {
   unsigned i=blockIdx.x*256+threadIdx.x;
   if (i<n) output[i]=fp8?float(static_cast<const __nv_fp8_e4m3*>(input)[i]):float(static_cast<const B*>(input)[i]);
+}
+__global__ void reference_activate(const B* gate_up, B* output, unsigned n) {
+  unsigned i=blockIdx.x*256+threadIdx.x;
+  if (i<n*704) output[i]=B(gewell::detail::gelu_tanh_multiply_bf16(float(gate_up[i/704*1408+i%704]),float(gate_up[i/704*1408+704+i%704])));
 }
 void compare(const B* actual, const B* expected, std::size_t n, const char* label) {
   for (std::size_t i=0;i<n;++i)
@@ -94,6 +99,7 @@ int main(int argc,char** argv) {
   D table(E*sizeof(s::ExpertWeights)), input(capacity*K*2), scores(capacity*E*2), scales(E*2), output(capacity*K*2+256);
   D ref_input(std::size_t(capacity)*K*4), ref_weight(elements*4), ref_output(std::size_t(std::max(capacity,1024u))*K*4);
   D group_input(std::size_t(std::max(capacity,1024u))*K*2);
+  D activation(std::size_t(capacity)*8*H*2);
   s::MoeWorkspace workspace(capacity);
   const auto initial_bytes=workspace.bytes();
   cublasHandle_t handle{}; blas(cublasCreate(&handle));
@@ -152,7 +158,8 @@ int main(int argc,char** argv) {
       }
       auto offsets=download<int>(workspace.offsets(),E+1), assignments=download<int>(workspace.sorted_assignments(),rows*8);
       auto gate_up=download<B>(workspace.gate_up_capture(),std::size_t(rows)*8*2*H);
-      auto activated=download<B>(workspace.activated_capture(),std::size_t(rows)*8*H);
+      reference_activate<<<(rows*8*H+255)/256,256>>>(static_cast<const B*>(workspace.gate_up_capture()),static_cast<B*>(activation.data()),rows*8);
+      auto activated=download<B>(activation.data(),std::size_t(rows)*8*H);
       auto down=download<B>(workspace.down_capture(),std::size_t(rows)*8*K);
       std::vector<B> ref_down(down.size());
       for (unsigned e=0;e<E;++e) {

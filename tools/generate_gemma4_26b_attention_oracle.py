@@ -59,12 +59,15 @@ def reference(q, k, v, norm, base, global_, fp8):
         maximum = torch.full((heads, count, 1), -torch.inf, device=q.device)
         denominator = torch.zeros_like(maximum)
         numerator = torch.zeros((heads, count, d), device=q.device)
-        for begin in range(0, end-first, 1024):
-            tile = scores[:, :, begin:begin+1024]
+        # Native key tiles: one 1280-key local tile covers a 256-row block's
+        # window; global blocks stream 2048-key tiles with online rescaling.
+        width = 2048 if global_ else 1280
+        for begin in range(0, end-first, width):
+            tile = scores[:, :, begin:begin+width]
             next_max = torch.maximum(maximum, tile.amax(-1, keepdim=True))
             old = torch.where(torch.isneginf(maximum), 0., (maximum-next_max).exp())
             weights = (tile-next_max).exp().bfloat16().float()
-            numerator = numerator*old + weights @ v[:, first+begin:min(end, first+begin+1024)]
+            numerator = numerator*old + weights @ v[:, first+begin:min(end, first+begin+width)]
             denominator = denominator*old + weights.sum(-1, keepdim=True)
             maximum = next_max
         out.append((numerator/denominator).bfloat16())

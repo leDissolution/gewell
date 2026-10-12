@@ -25,8 +25,8 @@ constexpr std::size_t K = m::kLocalKvHeadCount * m::kLocalHeadSize;
 constexpr std::size_t F = m::kMlpSize;
 
 std::uint32_t valid_rows(std::uint32_t rows) {
-  if (!rows || rows > kMaxDepth + 1)
-    throw std::invalid_argument("MTP verification rows must be in 1..1280");
+  if (!rows || rows > kMaxVerifierRows)
+    throw std::invalid_argument("MTP verification rows exceed the verifier row limit");
   return rows;
 }
 
@@ -51,31 +51,35 @@ struct Plans {
 struct Scratch {
   std::size_t h0, h1, h2, qr, qn, qq, kr, kn, vr, context, gate, up,
       product, logits, lc, ls, gc, gs, bytes = 0;
+  // NVFP4 GEMM outputs (h0, h2, gate/up) hold the GEMM's padded rows so it
+  // can write them directly instead of through a scratch copy.
+  std::uint32_t padded_rows;
 
-  explicit Scratch(std::uint32_t rows) {
-    auto add = [&](std::size_t count) {
+  explicit Scratch(std::uint32_t rows)
+      : padded_rows(std::uint32_t(nvfp4::padded_rows(rows, 2 * F))) {
+    auto add = [&](std::size_t count, std::size_t n) {
       auto off = bytes;
-      bytes = align(bytes + rows * count * sizeof(BFloat16));
+      bytes = align(bytes + n * count * sizeof(BFloat16));
       return off;
     };
-    h0 = add(H);
-    h1 = add(H);
-    h2 = add(H);
-    qr = add(fusion::kMaxQkvWidth);
-    qn = add(Q);
-    qq = add(Q);
-    kr = add(K);
-    kn = add(K);
-    vr = add(K);
-    context = add(Q);
-    gate = add(F);
-    up = add(F);
-    product = add(F);
-    logits = add(V);
-    lc = add(256);
-    ls = add(256);
-    gc = add(512);
-    gs = add(512);
+    h0 = add(H, padded_rows);
+    h1 = add(H, rows);
+    h2 = add(H, padded_rows);
+    qr = add(fusion::kMaxQkvWidth, rows);
+    qn = add(Q, rows);
+    qq = add(Q, rows);
+    kr = add(K, rows);
+    kn = add(K, rows);
+    vr = add(K, rows);
+    context = add(Q, rows);
+    gate = add(F, padded_rows);
+    up = add(F, padded_rows);
+    product = add(F, rows);
+    logits = add(V, rows);
+    lc = add(256, rows);
+    ls = add(256, rows);
+    gc = add(512, rows);
+    gs = add(512, rows);
   }
 };
 
@@ -438,7 +442,8 @@ void Verifier::run_batch(const std::uint32_t* tokens,
     const auto weight = [&](std::size_t offset) { return s.weights[b + offset]; };
     const auto projection = [&](std::size_t offset, std::uint32_t input_width,
                                 std::uint32_t output_width, const Linear& bf16,
-                                const BFloat16* input, BFloat16* output) {
+                                const BFloat16* input, BFloat16* output,
+                                std::uint32_t output_rows = 0) {
       const auto& fp8 = s.fp8_weights[b + offset];
       const auto& native = s.native_weights[b + offset];
       if (fp8.data)
@@ -446,7 +451,8 @@ void Verifier::run_batch(const std::uint32_t* tokens,
                                output, stream);
       else if (native.data && s.nvfp4_projections->fp4_activations(nvfp4::Phase::decode))
         s.nvfp4_projections->run(rows, input_width, output_width, input, native,
-                                output, stream);
+                                output, stream, nvfp4::InputTransform::identity,
+                                output_rows);
       else {
         const auto* bf16_weight = native.data
             ? s.nvfp4_projections->decode_weight(native, input_width, output_width, stream)
@@ -516,10 +522,11 @@ void Verifier::run_batch(const std::uint32_t* tokens,
       mtp_attention::run_fp8_batch(32, attention_inputs, global ? weight(4) : nullptr, kind,
           s.attention_scratch.data(), s.attention_scratch.size(), stream);
     else if (batched)
-      mtp_attention::run_batch(attention_inputs, global ? weight(4) : nullptr, kind,
+      mtp_attention::run_batch(32, attention_inputs, global ? weight(4) : nullptr, kind,
           s.attention_scratch.data(), s.attention_scratch.size(), stream);
 
-    projection(5 + shift, 32 * d, H, global ? plan.go : plan.lo, context, h2);
+    projection(5 + shift, 32 * d, H, global ? plan.go : plan.lo, context, h2,
+               l.padded_rows);
     detail::residual_norm<false><<<rows, detail::kNormThreads, 0, stream>>>(
         h2, weight(6 + shift), h0, nullptr, weight(7 + shift), h1);
     check(cudaGetLastError(), "MTP post-attention residual norm");
@@ -530,7 +537,8 @@ void Verifier::run_batch(const std::uint32_t* tokens,
                                                s.fp8_weights[b + 9 + shift]);
     bool interleaved = true;
     if (joined.data && s.nvfp4_projections->fp4_activations(nvfp4::Phase::decode)) {
-      s.nvfp4_projections->run(rows, H, 2 * F, h1, joined, gate, stream);
+      s.nvfp4_projections->run(rows, H, 2 * F, h1, joined, gate, stream,
+                               nvfp4::InputTransform::identity, l.padded_rows);
     } else if (fp8_joined.data) {
       s.fp8_projections->run_joined(rows, 2 * F, h1, fp8_joined, gate, stream);
     } else if (bf16_joined) {
@@ -547,11 +555,11 @@ void Verifier::run_batch(const std::uint32_t* tokens,
                             fp8::InputTransform::gelu_tanh_multiply);
     } else if (interleaved && down.data && s.nvfp4_projections->fp4_activations(nvfp4::Phase::decode)) {
       s.nvfp4_projections->run(rows, F, H, gate, down, h0, stream,
-                              nvfp4::InputTransform::gelu_tanh_multiply);
+                              nvfp4::InputTransform::gelu_tanh_multiply, l.padded_rows);
     } else {
       if (interleaved) p::gelu_tanh_multiply_interleaved(gate, product, rows, F, stream);
       else p::gelu_tanh_multiply(gate, up, product, rows * F, stream);
-      projection(10 + shift, F, H, plan.down, product, h0);
+      projection(10 + shift, F, H, plan.down, product, h0, l.padded_rows);
     }
     const std::size_t next_norm = i + 1 == m::kLayerCount
         ? m::kFinalNormPhysicalId : 1 + 14 * (i + 1) - (i + 1) / 6;

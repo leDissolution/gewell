@@ -22,6 +22,11 @@ inline constexpr std::uint32_t kGlobalHeadSize = 512;
 inline constexpr std::uint32_t kLocalWindowSize = 1'024;
 inline constexpr std::uint32_t kVocabSize = 262'144;
 inline constexpr std::uint32_t kMaxPositions = 262'144;
+inline constexpr std::uint32_t kMaxPrefillBatchRows = 8'192;
+inline constexpr std::uint32_t kDefaultPrefillChunkTokens = 4'096;
+inline constexpr std::uint32_t kDefaultPrefillBatchTokens = 4'096;
+// A full prefill batch fused with a full MTP verifier batch.
+inline constexpr std::uint32_t kMaxForwardRows = kMaxPrefillBatchRows + 4'096;
 inline constexpr float kEmbeddingScale = 53.0f;
 inline constexpr float kRmsEpsilon = 1e-6f;
 inline constexpr float kFinalLogitSoftcap = 30.0f;

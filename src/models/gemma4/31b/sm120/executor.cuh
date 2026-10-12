@@ -14,7 +14,7 @@
 namespace gewell::gemma4_31b::sm120 {
 
 struct RuntimeGenerationScratchLayout {
-  explicit constexpr RuntimeGenerationScratchLayout(std::size_t rows = kMultimodalChunkTokens)
+  explicit constexpr RuntimeGenerationScratchLayout(std::size_t rows = model::kVisionMaxSoftTokenCount)
       : kRows(rows) {}
   const std::size_t kRows;
   const std::size_t kHiddenElements =
@@ -236,13 +236,14 @@ class Executor {
         persistent_cache_(persistent_cache),
         persistent_execution_(persistent_execution),
         checkpoint_triggers_(std::move(checkpoint_triggers)),
-        scratch_layout_(std::max({kMultimodalChunkTokens, checked_prefill_chunk_tokens(chunk_cap), packed_rows})),
+        scratch_layout_(std::max({model::kVisionMaxSoftTokenCount, checked_prefill_chunk_tokens(chunk_cap),
+                                  packed_rows, decode_batch_capacity})),
         scratch_(scratch_layout_.kBytes),
         attention_scratch_(std::max(decode_attention_scratch_bytes(global_capacity_, decode_batch_capacity),
             local_compute == attention::Compute::fp8 || global_compute == attention::Compute::fp8
                 ? mtp_attention::scratch_bytes(1, global_capacity_) : std::size_t{0})),
         prefill_attention_scratch_(prefill::tensor_attention_scratch_bytes(
-            std::max({prefill_chunk_tokens_, chunk_cap, kMultimodalChunkTokens}))),
+            std::max({prefill_chunk_tokens_, chunk_cap, model::kVisionMaxSoftTokenCount}))),
         caches_(global_capacity_, persistent_cache, persistent_execution, local_format, global_format),
         outputs_(static_cast<std::size_t>(new_token_count) *
                  sizeof(std::uint32_t)),
@@ -273,7 +274,7 @@ class Executor {
     }
     if (seed) rng_.seed(*seed);
     if (mtp_depth > mtp_target::kMaxDepth)
-      fail("MTP depth", "fixed depth must be in 0..1279");
+      fail("MTP depth", "fixed depth exceeds the verifier row limit");
     mtp_depth_ = std::min(mtp_depth, new_token_count > 1 ? new_token_count - 2 : 0);
     if (mtp_depth_) {
       const std::size_t bytes = mtp_target::Verifier::staging_bytes(mtp_depth_ + 1);
@@ -410,7 +411,7 @@ class Executor {
                         std::uint32_t mtp_depth = 0, void* staging = nullptr,
                         std::size_t staging_bytes = 0) {
     if (!persistent_cache_ ||
-        capacity == 0 || capacity > kMaxBatchRows || mtp_) {
+        capacity == 0 || capacity > kMaxBatchRows || capacity > scratch_layout_.kRows || mtp_) {
       fail("batch executor", "invalid compact-global batch configuration");
     }
     batch_capacity_ = capacity;
@@ -444,35 +445,6 @@ class Executor {
               activation_policy_, &weights_.fp8_weights(), local_compute_, global_compute_),
           global_capacity_, capacity, mtp_depth, staging, staging_bytes,
           local_compute_, global_compute_);
-  }
-
-  void prefill_step(kv_cache::ExecutionId execution, const std::uint32_t* tokens,
-                    std::uint32_t position, std::uint32_t rows, bool final,
-                    BFloat16* saved_hidden = nullptr, const VisionPromptSlice* vision = nullptr) {
-    if (vision && (rows > kMultimodalChunkTokens || !vision->soft_features ||
-                   vision->begin < position || vision->begin >= vision->end ||
-                   std::uint64_t(vision->end) > std::uint64_t(position) + rows ||
-                   vision->end - vision->begin > model::kVisionMaxSoftTokenCount))
-      fail("image prefill", "requires one complete image within the chunk");
-    persistent_cache_->prepare_write(execution, position, rows, stream_.get());
-    prefill_chunk(tokens, position, rows, plans_for(rows), final, vision, execution);
-    if (!final && saved_hidden) {
-      primitives::rms_norm(
-          at<BFloat16>(scratch_layout_.kH0) + std::size_t(rows - 1) * model::kHiddenSize,
-          weights_.pointer(model::kFinalNormPhysicalId), saved_hidden, 1,
-          model::kHiddenSize, 1.0e-6F, stream_.get());
-    }
-    if (final) {
-      check_cuda(cudaMemcpyAsync(batch_capped_logits(0), capped_logits(),
-          kGenerationLogitRowBytes, cudaMemcpyDeviceToDevice, stream_.get()),
-          "save batch prefill logits");
-      check_cuda(cudaMemcpyAsync(batch_output_ids(), argmax(), sizeof(std::uint32_t),
-          cudaMemcpyDeviceToDevice, stream_.get()), "save batch prefill decision");
-      if (saved_hidden)
-        check_cuda(cudaMemcpyAsync(saved_hidden, batch_terminal_hidden(rows - 1),
-            model::kHiddenSize * sizeof(BFloat16), cudaMemcpyDeviceToDevice, stream_.get()),
-            "save batch prefill terminal hidden");
-    }
   }
 
   void prefill_batch(const std::vector<runtime::BatchPrefillInput>& inputs,
@@ -566,15 +538,10 @@ class Executor {
       for (std::size_t layer = 0; layer < views[i].size(); ++layer)
         views[i][layer] = persistent_cache_->layer(input.execution, layer);
       commits.push_back({static_cast<std::uint32_t>(input.row), &views[i],
-                         input.count});
+                         input.count, input.terminal_hidden});
     }
     batch_mtp_->commit_batch(commits, stream_.get());
     for (const auto& input : inputs) {
-      check_cuda(cudaMemcpyAsync(input.terminal_hidden,
-          batch_mtp_->hidden(input.row) +
-              std::size_t(input.count - 1) * model::kHiddenSize,
-          model::kHiddenSize * sizeof(BFloat16), cudaMemcpyDeviceToDevice,
-          stream_.get()), "save batch MTP terminal hidden");
       if (input.host_logits)
         check_cuda(cudaMemcpyAsync(input.host_logits,
             batch_mtp_->logits(input.row),

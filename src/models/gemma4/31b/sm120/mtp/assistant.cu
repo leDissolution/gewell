@@ -84,28 +84,27 @@ kv_cache::DeviceView local_cache_view(const FrozenCache& cache) {
   return view;
 }
 
-// 26B target embedding scale is already rounded to BF16 (53). The
-// assistant always uses this target table, not its own tied output table.
-struct Embedding26Input {
+// Embedding scales are already rounded to BF16 (31B 73.5, 26B 53). The
+// assistant always uses the target table, not its own tied output table.
+struct EmbeddingInput {
   const std::uint32_t* token;
   const BFloat16* hidden;
   BFloat16* output;
 };
-constexpr unsigned kEmbedding26Batch = 128;
-struct Embedding26Batch { Embedding26Input inputs[kEmbedding26Batch]; };
+constexpr unsigned kEmbeddingBatch = 128;
+struct EmbeddingBatch { EmbeddingInput inputs[kEmbeddingBatch]; };
 
-__global__ void embedding_26b(const BFloat16* table,
-                              const __grid_constant__ Embedding26Batch batch) {
-  constexpr unsigned width = gemma4_26b_a4b::kHiddenSize;
+template <unsigned Width, unsigned Vocabulary>
+__global__ void embedding_with_feedback(const BFloat16* table, float scale,
+                                        const __grid_constant__ EmbeddingBatch batch) {
   const auto& input = batch.inputs[blockIdx.y];
   const unsigned d = blockIdx.x * blockDim.x + threadIdx.x;
-  if (d >= width) return;
+  if (d >= Width) return;
   const auto token = *input.token;
-  if (token < gemma4_26b_a4b::kVocabSize)
+  if (token < Vocabulary)
     input.output[d] = __float2bfloat16_rn(
-        __bfloat162float(table[std::size_t(token) * width + d]) *
-        gemma4_26b_a4b::kEmbeddingScale);
-  input.output[width + d] = input.hidden[d];
+        __bfloat162float(table[std::size_t(token) * Width + d]) * scale);
+  input.output[Width + d] = input.hidden[d];
 }
 
 __device__ float block_reduce(float value, float* values) {
@@ -207,9 +206,12 @@ class Executor::Impl {
             "unknown assistant model");
     require(handle && weights.target_embedding && weights.target_global_k_norm,
             "handle and target weight views are required");
-    require(batch_capacity > 0 && batch_capacity <= 1280, "invalid assistant batch capacity");
+    require(batch_capacity > 0 && batch_capacity <= mtp_target::kMaxVerifierRows,
+            "invalid assistant batch capacity");
     for (const auto* weight : weights.assistant) require(weight, "incomplete assistant weight suffix");
-    attention_bytes = heads == 16 ? mtp_attention::frozen_scratch_bytes(heads, capacity)
+    // Frozen batches flush when scratch fills, so size it for a full 32-tile launch.
+    attention_bytes = heads == 16
+        ? mtp_attention::frozen_scratch_bytes(heads, capacity) * std::min(batch_capacity, 32U)
         : batch_attention_scratch_bytes(capacity, batch_capacity);
     // Single allocation; all BF16 regions have even lengths and the attention
     // arena starts at an explicitly aligned offset.
@@ -280,7 +282,7 @@ void Executor::Impl::forward(const std::vector<Input>& inputs, cudaStream_t stre
   const unsigned rows = inputs.size();
   require(rows > 0 && rows <= batch_capacity, "active assistant batch exceeds capacity");
   for (const auto& input : inputs) {
-    require(input.token && input.hidden && input.logits && input.feedback, "null forward input/output");
+    require(input.token && input.hidden, "null forward input");
     require(input.cache.processed_tokens <= capacity, "frozen prefix exceeds allocated scratch capacity");
     validate_cache(input.cache, model::AttentionKind::local, heads);
     validate_cache(input.cache, model::AttentionKind::global, heads);
@@ -298,53 +300,34 @@ void Executor::Impl::forward(const std::vector<Input>& inputs, cudaStream_t stre
     local_attention.reserve(rows);
     global_attention.reserve(rows);
   }
-  if (heads == 16) {
-    for (unsigned first = 0; first < rows; first += kEmbedding26Batch) {
-      Embedding26Batch batch{};
-      const unsigned count = std::min(kEmbedding26Batch, rows - first);
-      for (unsigned i = 0; i < count; ++i) {
-        const unsigned row = first + i;
-        batch.inputs[i] = {inputs[row].token, inputs[row].hidden,
-            s.combined + std::size_t(row) * 2 * target_hidden};
-      }
-      embedding_26b<<<dim3((target_hidden + 255) / 256, count), 256, 0, stream>>>(
-          s.weights.target_embedding, batch);
-      check_cuda(cudaGetLastError(), "26B batch embedding and feedback launch");
+  for (unsigned first = 0; first < rows; first += kEmbeddingBatch) {
+    EmbeddingBatch batch{};
+    const unsigned count = std::min(kEmbeddingBatch, rows - first);
+    for (unsigned i = 0; i < count; ++i) {
+      const unsigned row = first + i;
+      batch.inputs[i] = {inputs[row].token, inputs[row].hidden,
+          s.combined + std::size_t(row) * 2 * target_hidden};
     }
+    const dim3 grid((target_hidden + 255) / 256, count);
+    if (heads == 16)
+      embedding_with_feedback<gemma4_26b_a4b::kHiddenSize, gemma4_26b_a4b::kVocabSize>
+          <<<grid, 256, 0, stream>>>(s.weights.target_embedding, gemma4_26b_a4b::kEmbeddingScale, batch);
+    else
+      embedding_with_feedback<model::kHiddenSize, model::kVocabSize>
+          <<<grid, 256, 0, stream>>>(s.weights.target_embedding, 73.5F, batch);
+    check_cuda(cudaGetLastError(), "batch embedding and feedback launch");
+  }
+  if (heads != 16 && rows == 1) {
+    primitives::generate_rope_factors_m1(
+        s.local_cos, s.local_sin, s.global_cos, s.global_sin,
+        inputs[0].cache.processed_tokens, stream);
+  } else {
     std::vector<primitives::RopeFactorsM1Input> factors;
     factors.reserve(rows);
     for (unsigned row = 0; row < rows; ++row)
       factors.push_back({s.local_cos + row * 256, s.local_sin + row * 256,
           s.global_cos + row * 512, s.global_sin + row * 512,
           inputs[row].cache.processed_tokens});
-    primitives::generate_rope_factors_m1_batch(factors, stream);
-  } else if (rows == 1) {
-    primitives::embedding_lookup_device_token(
-        s.weights.target_embedding, inputs[0].token, s.combined, stream);
-    check_cuda(cudaMemcpyAsync(s.combined + target_hidden,
-        inputs[0].hidden, target_hidden * sizeof(BFloat16),
-        cudaMemcpyDeviceToDevice, stream), "copy feedback input");
-    primitives::generate_rope_factors_m1(
-        s.local_cos, s.local_sin, s.global_cos, s.global_sin,
-        inputs[0].cache.processed_tokens, stream);
-  } else {
-    std::vector<primitives::DeviceTokenEmbeddingInput> embeddings;
-    std::vector<primitives::RopeFactorsM1Input> factors;
-    embeddings.reserve(rows);
-    factors.reserve(rows);
-    for (unsigned row = 0; row < rows; ++row) {
-      auto* combined_row =
-          s.combined + std::size_t(row) * 2 * target_hidden;
-      check_cuda(cudaMemcpyAsync(combined_row + target_hidden,
-          inputs[row].hidden, target_hidden * sizeof(BFloat16),
-          cudaMemcpyDeviceToDevice, stream), "copy feedback input");
-      embeddings.push_back({inputs[row].token, combined_row});
-      factors.push_back({s.local_cos + row * 256,
-          s.local_sin + row * 256, s.global_cos + row * 512,
-          s.global_sin + row * 512, inputs[row].cache.processed_tokens});
-    }
-    primitives::embedding_lookup_device_token_batch(
-        s.weights.target_embedding, embeddings, stream);
     primitives::generate_rope_factors_m1_batch(factors, stream);
   }
   p.pre.run(handle, s.combined, s.weights.assistant[46], s.hidden, stream);
@@ -439,6 +422,16 @@ void Executor::Impl::forward(const std::vector<Input>& inputs, cudaStream_t stre
     capture(inputs[row].logits, s.logits + std::size_t(row) * model::kVocabSize, model::kVocabSize);
     capture(inputs[row].feedback, s.feedback + std::size_t(row) * target_hidden, target_hidden);
   }
+}
+
+const BFloat16* Executor::logits(std::uint32_t row) const {
+  require(row < impl_->batch_capacity, "logit row exceeds batch capacity");
+  return impl_->logits + std::size_t(row) * model::kVocabSize;
+}
+
+const BFloat16* Executor::feedback(std::uint32_t row) const {
+  require(row < impl_->batch_capacity, "feedback row exceeds batch capacity");
+  return impl_->feedback + std::size_t(row) * impl_->target_hidden;
 }
 
 }  // namespace gewell::mtp_assistant

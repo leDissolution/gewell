@@ -275,6 +275,7 @@ int run_jobs(const std::string& artifact_path, std::uint32_t max_batch,
   settings.mtp_depth = effective_mtp_depth(settings.mtp_depth, settings.assistant_path, settings.mtp_min_depth);
   if (!settings.mtp_depth) settings.mtp_min_depth = 0;
   const auto selected_model = artifact_model(artifact_path);
+  resolve_prefill_caps(selected_model, settings.prefill_chunk_tokens, settings.prefill_batch_tokens);
   const auto& contract = text_contract(selected_model);
   const auto limits = live_batch_limits(max_batch, settings, 256, selected_model);
   Signals signals;

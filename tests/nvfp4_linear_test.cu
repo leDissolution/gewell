@@ -205,7 +205,7 @@ void check_vllm_rounding_boundaries(cublasLtHandle_t handle) {
 }
 
 void check_shape(cublasLtHandle_t handle, Matrix& matrix, unsigned rows,
-                 bool graph = false) {
+                 bool graph = false, bool direct = false) {
   const unsigned k = matrix.k, n = matrix.n;
   const float input_global = 0.0113F, weight_global = 0.0737F;
   std::vector<__nv_bfloat16> input(std::size_t(rows) * k);
@@ -219,15 +219,17 @@ void check_shape(cublasLtHandle_t handle, Matrix& matrix, unsigned rows,
     }
   }
   Buffer device_input(input.size() * sizeof(__nv_bfloat16));
-  Buffer output(std::size_t(rows) * n * sizeof(__nv_bfloat16) + 256);
   Plan plan(handle, rows, k, n);
+  const unsigned output_rows = direct ? plan.output_rows() : rows;
+  const std::size_t output_bytes = std::size_t(output_rows) * n * sizeof(__nv_bfloat16);
+  Buffer output(output_bytes + 256);
   if (plan.scratch_bytes() >
       gewell::nvfp4::scratch_upper_bound_bytes(rows, k, n)) {
     throw std::runtime_error("NVFP4 plan exceeds advertised scratch bound");
   }
   Buffer scratch(plan.scratch_bytes() + 256);
   cuda_check(cudaMemcpy(device_input.data, input.data(), input.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
-  cuda_check(cudaMemset(output.data, 0xCD, std::size_t(rows) * n * sizeof(__nv_bfloat16) + 256));
+  cuda_check(cudaMemset(output.data, 0xCD, output_bytes + 256));
   cuda_check(cudaMemset(scratch.data, 0xCD, plan.scratch_bytes() + 256));
   Weight weight{matrix.device_packed.as<std::uint8_t>(), matrix.device_scales.as<std::uint8_t>(), input_global, weight_global};
   cudaStream_t stream;
@@ -236,7 +238,8 @@ void check_shape(cublasLtHandle_t handle, Matrix& matrix, unsigned rows,
     cudaGraph_t captured;
     cudaGraphExec_t executable;
     cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-    plan.run(device_input.as<__nv_bfloat16>(), weight, output.as<__nv_bfloat16>(), scratch.data, plan.scratch_bytes(), stream);
+    plan.run(device_input.as<__nv_bfloat16>(), weight, output.as<__nv_bfloat16>(), scratch.data, plan.scratch_bytes(), stream,
+             gewell::nvfp4::InputTransform::identity, output_rows);
     cuda_check(cudaStreamEndCapture(stream, &captured));
     cuda_check(cudaGraphInstantiate(&executable, captured, 0));
     cuda_check(cudaGraphLaunch(executable, stream));
@@ -245,11 +248,12 @@ void check_shape(cublasLtHandle_t handle, Matrix& matrix, unsigned rows,
     cuda_check(cudaGraphExecDestroy(executable));
     cuda_check(cudaGraphDestroy(captured));
   } else {
-    plan.run(device_input.as<__nv_bfloat16>(), weight, output.as<__nv_bfloat16>(), scratch.data, plan.scratch_bytes(), stream);
+    plan.run(device_input.as<__nv_bfloat16>(), weight, output.as<__nv_bfloat16>(), scratch.data, plan.scratch_bytes(), stream,
+             gewell::nvfp4::InputTransform::identity, output_rows);
     cuda_check(cudaStreamSynchronize(stream));
   }
   cuda_check(cudaStreamDestroy(stream));
-  verify_guard(output, std::size_t(rows) * n * sizeof(__nv_bfloat16));
+  verify_guard(output, output_bytes);
   verify_guard(scratch, plan.scratch_bytes());
 
   std::vector<unsigned> selected_rows{0, rows / 2, rows - 1};
@@ -293,7 +297,8 @@ void check_shape(cublasLtHandle_t handle, Matrix& matrix, unsigned rows,
     }
   }
   std::cout << "native NVFP4 rows=" << rows << " K=" << k << " N=" << n
-            << " max BF16 absolute error=" << worst << (graph ? " graph" : "") << '\n';
+            << " max BF16 absolute error=" << worst << (graph ? " graph" : "")
+            << (direct ? " direct" : "") << '\n';
 }
 void check_gate_up(cublasLtHandle_t handle) {
   constexpr unsigned k = 5376, n = 21504;
@@ -401,13 +406,15 @@ int main() {
     }
     {
       Matrix down(21504, 5376);
-      for (unsigned rows : {1u, 17u, 32u, 129u, 511u, 512u, 513u, 1024u, 1280u, 2048u, 2592u, 4096u})
+      for (unsigned rows : {1u, 16u, 17u, 32u, 129u, 511u, 512u, 513u, 1024u, 1280u, 2048u, 2592u, 4096u})
         check_shape(handle, down, rows, rows == 512);
     }
     {
       Matrix joined(5376, 43008);
       for (unsigned rows : {511u, 512u, 513u, 1024u, 2048u, 2848u, 4096u})
         check_shape(handle, joined, rows, rows == 513);
+      // Verifier rows write the padded 64-row output directly.
+      check_shape(handle, joined, 4, true, true);
     }
     // Local/global Q, K/V and O have distinct widths. Exercise decode,
     // padded batches, prefill tails and graph capture for every shape.
@@ -417,6 +424,7 @@ int main() {
       Matrix attention(k, n);
       for (unsigned rows : {1u, 3u, 33u, 129u, 1024u})
         check_shape(handle, attention, rows, rows == 3);
+      check_shape(handle, attention, 4, false, true);
     }
     bool rejected = false;
     try { Plan invalid(handle, 0, 5376, 21504); } catch (const std::invalid_argument&) { rejected = true; }

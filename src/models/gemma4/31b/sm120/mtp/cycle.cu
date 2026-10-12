@@ -17,6 +17,7 @@ namespace model = gemma4_31b;
 using mtp_cuda::check;
 constexpr std::size_t kVocabulary = model::kVocabSize;
 constexpr std::size_t kMaskWords = mtp_sampling::mask_words(kVocabulary);
+static_assert(mtp_sampling::kMaxDraftTokens == mtp_target::kMaxDepth);
 
 void require(bool condition, const char* message) {
   if (!condition) {
@@ -27,8 +28,8 @@ void require(bool condition, const char* message) {
 std::uint32_t batch_capacity(std::uint32_t capacity, std::uint32_t depth,
                               void* staging, std::size_t bytes, std::size_t stride) {
   require(capacity > 0 && depth > 0 && depth <= mtp_target::kMaxDepth &&
-              std::uint64_t(capacity) * (depth + 1) <= mtp_target::kMaxDepth + 1,
-          "batch verification exceeds 1280 rows");
+              std::uint64_t(capacity) * (depth + 1) <= mtp_target::kMaxVerifierRows,
+          "batch verification exceeds the verifier row limit");
   require(staging && bytes / capacity >= stride,
           "batch staging is too small");
   return capacity;
@@ -64,7 +65,7 @@ class PinnedWords final {
  public:
   explicit PinnedWords(std::size_t count) : bytes_(count * sizeof(std::uint32_t)) {
     check(cudaMallocHost(reinterpret_cast<void**>(&data_), bytes_),
-          "allocate MTP constraint host scratch");
+          "allocate MTP pinned host scratch");
   }
   ~PinnedWords() { cudaFreeHost(data_); }
   PinnedWords(const PinnedWords&) = delete;
@@ -182,19 +183,22 @@ struct Layout {
   std::size_t draft_probs;
   std::size_t sampling;
   std::size_t sampling_bytes;
-  std::size_t input_ids;
-  std::size_t output_ids;
+  std::size_t input_ids{};
+  std::size_t output_ids{};
   std::size_t greedy_ids;
-  std::size_t assistant_logits;
-  std::size_t feedback;
-  std::size_t uniforms;
-  std::size_t status;
-  std::size_t result;
+  std::size_t assistant_logits{};
+  std::size_t feedback{};
+  std::size_t uniforms{};
+  std::size_t status{};
+  std::size_t result{};
   std::size_t bytes{};
 
-  explicit Layout(std::uint32_t depth, unsigned hidden_width = model::kHiddenSize) {
+  // Batch keeps assistant rows in the executor and control state in one
+  // shared buffer, so only single-request cycles reserve them here.
+  explicit Layout(std::uint32_t depth, unsigned hidden_width = model::kHiddenSize,
+                  bool single_request = true) {
     require(depth > 0 && depth <= mtp_target::kMaxDepth,
-            "maximum depth must be in 1..1279");
+            "maximum depth exceeds the verifier row limit");
     const auto add = [this](std::size_t length) {
       require(length <= std::numeric_limits<std::size_t>::max() - bytes - 255,
               "device scratch size overflows");
@@ -207,9 +211,10 @@ struct Layout {
     draft_probs = add(static_cast<std::size_t>(depth) * kVocabulary * sizeof(float));
     sampling_bytes = mtp_sampling::scratch_bytes(kVocabulary);
     sampling = add(sampling_bytes);
+    greedy_ids = add((static_cast<std::size_t>(depth) + 1) * sizeof(std::uint32_t));
+    if (!single_request) return;
     input_ids = add((static_cast<std::size_t>(depth) + 1) * sizeof(std::uint32_t));
     output_ids = add((static_cast<std::size_t>(depth) + 1) * sizeof(std::uint32_t));
-    greedy_ids = add((static_cast<std::size_t>(depth) + 1) * sizeof(std::uint32_t));
     assistant_logits = add(kVocabulary * sizeof(mtp_target::BFloat16));
     feedback = add(hidden_width * sizeof(mtp_target::BFloat16));
     uniforms = add((2 * static_cast<std::size_t>(depth) + 1) * sizeof(float));
@@ -286,6 +291,20 @@ __global__ void copy_safe_token(const std::uint32_t* source,
   } else {
     *destination = token;
   }
+}
+
+constexpr unsigned kTerminalBatchEntries = 32;
+struct TerminalRows {
+  const uint4* source[kTerminalBatchEntries];
+  uint4* destination[kTerminalBatchEntries];
+};
+
+__global__ void copy_terminal_rows(const __grid_constant__ TerminalRows rows,
+                                   unsigned vectors) {
+  const auto* source = rows.source[blockIdx.x];
+  auto* destination = rows.destination[blockIdx.x];
+  for (unsigned index = threadIdx.x; index < vectors; index += blockDim.x)
+    destination[index] = source[index];
 }
 
 }  // namespace
@@ -589,7 +608,27 @@ struct Batch::Impl {
   void* staging;
   std::size_t stage_stride;
   Layout layout;
-  mtp_cuda::Buffer own, tokens;
+  mtp_cuda::Buffer own;
+  // Small per-request state shares one buffer so each cycle needs one upload
+  // (cleared status/results/outputs, uniforms, pending IDs) and one download.
+  struct Control {
+    std::size_t status{}, result{}, outputs{}, uniforms{}, ids{}, download_bytes{}, bytes{};
+    Control(std::uint32_t cap, std::uint32_t depth) {
+      const auto add = [this](std::size_t length) {
+        const auto offset = bytes;
+        bytes = mtp_cuda::align(bytes + length);
+        return offset;
+      };
+      status = add(cap * sizeof(mtp_sampling::Status));
+      result = add(cap * sizeof(mtp_sampling::Result));
+      outputs = add(std::size_t(cap) * (depth + 1) * sizeof(std::uint32_t));
+      download_bytes = bytes;
+      uniforms = add(std::size_t(cap) * (2 * depth + 1) * sizeof(float));
+      ids = add(std::size_t(cap) * (depth + 1) * sizeof(std::uint32_t));
+    }
+  } control;
+  mtp_cuda::Buffer device_control;
+  PinnedWords host_control;
   // Allocated only when capture is requested; reused across sampled batches.
   std::unique_ptr<mtp_cuda::Buffer> capture, probe_capture;
   ConstraintBuffers constraints;
@@ -607,9 +646,10 @@ struct Batch::Impl {
         layer_count(hidden_width==gemma4_26b_a4b::kHiddenSize ? 30 : 60),
         capacity(batch_capacity(cap, depth, stage, bytes, target->staging_bytes(depth+1))),
         max_depth(depth), context_capacity(context), staging(stage),
-        stage_stride(target->staging_bytes(depth+1)), layout(depth, hidden_width),
+        stage_stride(target->staging_bytes(depth+1)), layout(depth, hidden_width, false),
         own(std::size_t(cap) * layout.bytes),
-        tokens(std::size_t(cap) * (depth + 1) * sizeof(std::uint32_t)),
+        control(cap, depth), device_control(control.bytes),
+        host_control(control.bytes / sizeof(std::uint32_t)),
         constraints(cap * (depth + 1)),
         assistant(target->model(),
             handle,target->assistant_weights(),context,cap,local_compute,global_compute) {}
@@ -617,6 +657,22 @@ struct Batch::Impl {
   template <typename T> T* at(std::size_t request, std::size_t offset) const {
     return own.at<T>(request * layout.bytes + offset);
   }
+  template <typename T> T* host(std::size_t offset) const {
+    return reinterpret_cast<T*>(reinterpret_cast<char*>(host_control.data()) + offset);
+  }
+  mtp_sampling::Status* status(std::size_t i) const {
+    return device_control.at<mtp_sampling::Status>(control.status) + i;
+  }
+  mtp_sampling::Result* result(std::size_t i) const {
+    return device_control.at<mtp_sampling::Result>(control.result) + i;
+  }
+  std::uint32_t* outputs(std::size_t i) const {
+    return device_control.at<std::uint32_t>(control.outputs) + i * (max_depth + 1);
+  }
+  float* uniforms(std::size_t i) const {
+    return device_control.at<float>(control.uniforms) + i * (2 * max_depth + 1);
+  }
+  std::uint32_t* ids() const { return device_control.at<std::uint32_t>(control.ids); }
 };
 
 Batch::Batch(cublasLtHandle_t handle, std::unique_ptr<BatchTarget> target,
@@ -628,14 +684,14 @@ Batch::Batch(cublasLtHandle_t handle, std::unique_ptr<BatchTarget> target,
 Batch::~Batch() = default;
 
 std::size_t Batch::scratch_bytes() const {
-  return impl_->own.size() + impl_->tokens.size() + impl_->assistant.scratch_bytes() +
+  return impl_->own.size() + impl_->device_control.size() + impl_->assistant.scratch_bytes() +
       impl_->target->scratch_bytes() + impl_->constraints.device_masks.size() +
       (impl_->capture ? impl_->capture->size() : 0) +
       (impl_->probe_capture ? impl_->probe_capture->size() : 0);
 }
 
 std::size_t Batch::host_scratch_bytes() const {
-  return impl_->constraints.host_bytes();
+  return impl_->constraints.host_bytes() + impl_->host_control.size();
 }
 
 BatchOutcome Batch::run(const std::vector<BatchInput>& inputs, cudaStream_t stream) {
@@ -648,7 +704,6 @@ BatchOutcome Batch::run(const std::vector<BatchInput>& inputs, cudaStream_t stre
   s.compact_sizes.resize(inputs.size());
   BatchOutcome outcome;
   outcome.requests.resize(inputs.size());
-  std::vector<mtp_sampling::Status> statuses(inputs.size());
   std::vector<std::size_t> capture_offsets(inputs.size());
   std::size_t capture_rows = 0, probe_elements = 0, probe_outputs = 0;
   std::vector<std::size_t> probe_offsets(inputs.size()), probe_output_offsets(inputs.size());
@@ -729,39 +784,39 @@ BatchOutcome Batch::run(const std::vector<BatchInput>& inputs, cudaStream_t stre
   }
   s.target->prepare(total_rows);
   s.draft_begin.record(stream);
+  const auto& c = s.control;
+  std::fill_n(s.host_control.data(), c.bytes / sizeof(std::uint32_t), 0U);
   for (std::size_t i = 0; i < inputs.size(); ++i) {
-    const auto& input = inputs[i];
-    auto* status = s.at<mtp_sampling::Status>(i, l.status);
-    auto* ids = s.tokens.at<std::uint32_t>() + s.offsets[i];
-    auto* uniforms = s.at<float>(i, l.uniforms);
-    mtp_sampling::clear_status(status, stream);
-    check(cudaMemcpyAsync(ids, &input.pending_token, sizeof(std::uint32_t),
-                          cudaMemcpyHostToDevice, stream), "upload batch pending token");
-    check(cudaMemcpyAsync(uniforms, input.uniforms.data(), input.uniforms.size() * sizeof(float),
-                          cudaMemcpyHostToDevice, stream), "upload batch uniforms");
-    check(cudaMemsetAsync(s.at<void>(i, l.output_ids), 0,
-                          (input.depth + 1) * sizeof(std::uint32_t), stream),
-          "clear batch speculative outputs");
+    std::copy(inputs[i].uniforms.begin(), inputs[i].uniforms.end(),
+              s.host<float>(c.uniforms) + i * (2 * s.max_depth + 1));
+    s.host<std::uint32_t>(c.ids)[s.offsets[i]] = inputs[i].pending_token;
   }
+  check(cudaMemcpyAsync(s.device_control.data(), s.host_control.data(), c.bytes,
+                        cudaMemcpyHostToDevice, stream), "upload batch MTP control");
   std::vector<mtp_assistant::Input> drafts;
   std::vector<mtp_sampling::GreedyDistributionInput> greedy_distributions;
   std::vector<mtp_sampling::GreedyVerificationInput> greedy_verifications;
   std::vector<mtp_sampling::CompactDistributionInput> compact_distributions;
+  std::vector<mtp_sampling::CompactSampleInput> compact_samples;
+  std::vector<mtp_sampling::CompactVerificationInput> compact_verifications;
   drafts.reserve(inputs.size());
   greedy_distributions.reserve(total_rows);
   greedy_verifications.reserve(inputs.size());
   compact_distributions.reserve(inputs.size());
+  compact_samples.reserve(inputs.size());
+  compact_verifications.reserve(inputs.size());
+  std::vector<std::uint32_t> draft_rows(inputs.size());
   for (std::uint32_t step = 0; step < s.max_depth; ++step) {
     drafts.clear();
     for (std::size_t i = 0; i < inputs.size(); ++i) {
       const auto& input = inputs[i];
       if (step >= input.depth) continue;
-      auto* feedback = s.at<mtp_target::BFloat16>(i, l.feedback);
-      drafts.push_back({s.tokens.at<std::uint32_t>() + s.offsets[i] + step,
-          step ? feedback : input.target_hidden, frozen_cache(input.caches, input.position, s.layer_count - 2),
-          s.at<mtp_target::BFloat16>(i, l.assistant_logits), feedback,
+      drafts.push_back({s.ids() + s.offsets[i] + step,
+          step ? s.assistant.feedback(draft_rows[i]) : input.target_hidden,
+          frozen_cache(input.caches, input.position, s.layer_count - 2), nullptr, nullptr,
           input.capture ? s.capture->at<mtp_target::BFloat16>() +
               (capture_offsets[i] + step) * model::kAssistantHiddenSize : nullptr});
+      draft_rows[i] = drafts.size() - 1;
     }
     if (drafts.empty()) break;
     s.assistant.forward_batch(drafts, stream);
@@ -769,10 +824,10 @@ BatchOutcome Batch::run(const std::vector<BatchInput>& inputs, cudaStream_t stre
       greedy_distributions.clear();
       for (std::size_t i = 0; i < inputs.size(); ++i) {
         if (step >= inputs[i].depth) continue;
-        auto* ids = s.tokens.at<std::uint32_t>() + s.offsets[i];
+        auto* ids = s.ids() + s.offsets[i];
         greedy_distributions.push_back({
-            s.at<mtp_target::BFloat16>(i, l.assistant_logits),
-            nullptr, nullptr, s.at<mtp_sampling::Status>(i, l.status),
+            s.assistant.logits(draft_rows[i]),
+            nullptr, nullptr, s.status(i),
             s.at<std::uint32_t>(i, l.greedy_ids) + step,
             ids + step + 1});
       }
@@ -784,44 +839,54 @@ BatchOutcome Batch::run(const std::vector<BatchInput>& inputs, cudaStream_t stre
         const auto& input = inputs[i];
         if (step >= input.depth || !s.compact_sizes[i]) continue;
         compact_distributions.push_back({
-            s.at<mtp_target::BFloat16>(i, l.assistant_logits),
+            s.assistant.logits(draft_rows[i]),
             input.temperature, input.top_p, s.compact_sizes[i],
             s.at<mtp_sampling::TokenProbability>(i, l.draft_probs) +
                 std::size_t(step) * s.compact_sizes[i],
             s.at<void>(i, l.sampling), l.sampling_bytes,
-            s.at<mtp_sampling::Status>(i, l.status), nullptr});
+            s.status(i), nullptr});
       }
       if (!compact_distributions.empty())
         mtp_sampling::build_compact_distributions(compact_distributions,
                                                   kVocabulary, stream);
+      compact_samples.clear();
       for (std::size_t i = 0; i < inputs.size(); ++i) {
         const auto& input = inputs[i];
         if (step >= input.depth) continue;
-        auto* status = s.at<mtp_sampling::Status>(i, l.status);
-        auto* ids = s.tokens.at<std::uint32_t>() + s.offsets[i];
-        auto* uniforms = s.at<float>(i, l.uniforms);
+        auto* status = s.status(i);
+        auto* ids = s.ids() + s.offsets[i];
+        auto* uniforms = s.uniforms(i);
+        if (s.compact_sizes[i]) {
+          compact_samples.push_back({
+              s.at<mtp_sampling::TokenProbability>(i, l.draft_probs) +
+                  std::size_t(step) * s.compact_sizes[i],
+              s.compact_sizes[i], uniforms + step, ids + step + 1, status});
+          continue;
+        }
         void* sampling = s.at<void>(i, l.sampling);
         auto* probabilities = s.at<float>(i, l.draft_probs);
-        if (!s.compact_sizes[i]) build_probability_row(
-            s.at<mtp_target::BFloat16>(i, l.assistant_logits),
+        build_probability_row(
+            s.assistant.logits(draft_rows[i]),
             input.temperature, input.top_p, input.top_k, probabilities, step,
-            s.compact_sizes[i], sampling, l.sampling_bytes, status, stream);
+            0, sampling, l.sampling_bytes, status, stream);
         sample_probability_row(
-            probabilities, step, s.compact_sizes[i], uniforms + step, ids + step + 1,
+            probabilities, step, 0, uniforms + step, ids + step + 1,
             sampling, l.sampling_bytes, status, stream);
         copy_safe_token<<<1, 1, 0, stream>>>(
             ids + step + 1, ids + step + 1, status);
         check(cudaGetLastError(), "guard batch MTP proposal");
       }
+      if (!compact_samples.empty())
+        mtp_sampling::sample_compact_distributions(compact_samples, kVocabulary, stream);
     }
   }
   if (constrained) {
-    s.constraints.download(s.tokens.at<std::uint32_t>(), total_rows, stream);
+    s.constraints.download(s.ids(), total_rows, stream);
     outcome.constraint_draft_downloads = 1;
     outcome.constraint_draft_bytes = std::size_t(total_rows) * sizeof(std::uint32_t);
   }
   s.verify_begin.record(stream);
-  s.target->run_batch(s.tokens.at<std::uint32_t>(), s.verification, stream);
+  s.target->run_batch(s.ids(), s.verification, stream);
   s.select_begin.record(stream);
   if (constrained) {
     try {
@@ -852,9 +917,9 @@ BatchOutcome Batch::run(const std::vector<BatchInput>& inputs, cudaStream_t stre
             input.constraint_mask
                 ? s.constraints.row(s.offsets[i] + row)
                 : nullptr,
-            s.at<mtp_sampling::Status>(i, l.status),
+            s.status(i),
             s.at<std::uint32_t>(i, l.greedy_ids) + row,
-            s.at<std::uint32_t>(i, l.output_ids) + row});
+            s.outputs(i) + row});
       }
     }
     mtp_sampling::build_greedy_distributions(
@@ -862,14 +927,12 @@ BatchOutcome Batch::run(const std::vector<BatchInput>& inputs, cudaStream_t stre
     greedy_verifications.clear();
     for (std::size_t i = 0; i < inputs.size(); ++i) {
       const auto depth = inputs[i].depth;
-      auto* uniforms = s.at<float>(i, l.uniforms);
+      auto* uniforms = s.uniforms(i);
       greedy_verifications.push_back({
           s.at<std::uint32_t>(i, l.greedy_ids),
-          depth ? s.tokens.at<std::uint32_t>() + s.offsets[i] + 1 : nullptr,
+          depth ? s.ids() + s.offsets[i] + 1 : nullptr,
           depth ? uniforms + depth : nullptr, uniforms + 2 * depth, depth,
-          s.at<std::uint32_t>(i, l.output_ids),
-          s.at<mtp_sampling::Result>(i, l.result),
-          s.at<mtp_sampling::Status>(i, l.status)});
+          s.outputs(i), s.result(i), s.status(i)});
     }
     mtp_sampling::verify_greedy_sequences(greedy_verifications, kVocabulary,
                                           stream);
@@ -888,7 +951,7 @@ BatchOutcome Batch::run(const std::vector<BatchInput>& inputs, cudaStream_t stre
             s.at<mtp_sampling::TokenProbability>(i, l.target_probs) +
                 std::size_t(row) * s.compact_sizes[i],
             s.at<void>(i, l.sampling), l.sampling_bytes,
-            s.at<mtp_sampling::Status>(i, l.status),
+            s.status(i),
             input.constraint_mask ? s.constraints.row(s.offsets[i] + row) : nullptr});
       }
       if (compact_distributions.empty()) break;
@@ -896,53 +959,62 @@ BatchOutcome Batch::run(const std::vector<BatchInput>& inputs, cudaStream_t stre
                                                 kVocabulary, stream);
     }
   }
-  for (std::size_t i = 0; i < inputs.size(); ++i) {
-    const auto& input = inputs[i];
-    auto* status = s.at<mtp_sampling::Status>(i, l.status);
-    auto* target_probs = s.at<float>(i, l.target_probs);
-    auto* uniforms = s.at<float>(i, l.uniforms);
-    void* sampling = s.at<void>(i, l.sampling);
-    if (!greedy && !s.compact_sizes[i])
+  if (!greedy) {
+    compact_verifications.clear();
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+      const auto& input = inputs[i];
+      auto* status = s.status(i);
+      auto* target_probs = s.at<float>(i, l.target_probs);
+      auto* draft_probs = s.at<float>(i, l.draft_probs);
+      auto* draft_ids = s.ids() + s.offsets[i] + 1;
+      auto* uniforms = s.uniforms(i);
+      if (s.compact_sizes[i]) {
+        compact_verifications.push_back({
+            reinterpret_cast<const mtp_sampling::TokenProbability*>(target_probs),
+            reinterpret_cast<const mtp_sampling::TokenProbability*>(draft_probs),
+            draft_ids, input.depth, s.compact_sizes[i], uniforms + input.depth,
+            uniforms + 2 * input.depth, s.outputs(i), s.result(i), status});
+        continue;
+      }
+      void* sampling = s.at<void>(i, l.sampling);
       for (std::uint32_t row = 0; row <= input.depth; ++row)
         build_probability_row(
             logits(i) + std::size_t(row) * kVocabulary,
             input.temperature, input.top_p, input.top_k,
-            target_probs, row, s.compact_sizes[i], sampling,
+            target_probs, row, 0, sampling,
             l.sampling_bytes, status, stream,
             input.constraint_mask
                 ? s.constraints.row(s.offsets[i] + row)
                 : nullptr);
-    if (!greedy)
-      verify_probability_rows(target_probs,
-          s.at<float>(i, l.draft_probs),
-          s.tokens.at<std::uint32_t>() + s.offsets[i] + 1, input.depth,
-          s.compact_sizes[i], uniforms + input.depth, uniforms + 2 * input.depth,
-          s.at<std::uint32_t>(i, l.output_ids),
-          s.at<mtp_sampling::Result>(i, l.result), sampling,
+      verify_probability_rows(target_probs, draft_probs, draft_ids, input.depth,
+          0, uniforms + input.depth, uniforms + 2 * input.depth,
+          s.outputs(i), s.result(i), sampling,
           l.sampling_bytes, status, stream);
+    }
+    if (!compact_verifications.empty())
+      mtp_sampling::verify_compact_sequences(compact_verifications, kVocabulary, stream);
   }
   s.select_end.record(stream);
   for (std::size_t i = 0; i < inputs.size(); ++i) {
-    auto& result = outcome.requests[i];
     if (auto* probes = inputs[i].capture_next) {
       auto* selected_probes = s.probe_capture->at<std::uint16_t>(probe_output_base) + probe_output_offsets[i];
       mtp_sampling::gather_capture_rows(s.probe_capture->at<std::uint16_t>() + probe_offsets[i],
           probes->layers.size(), inputs[i].depth + 1, probes->width,
-          s.at<mtp_sampling::Result>(i, l.result), s.at<mtp_sampling::Status>(i, l.status), selected_probes, stream);
+          s.result(i), s.status(i), selected_probes, stream);
       check(cudaMemcpyAsync(probes->hidden.data(), selected_probes, probes->hidden.size() * sizeof(std::uint16_t),
           cudaMemcpyDeviceToHost, stream), "capture selected target layer probes");
     }
     if (!inputs[i].depth_probes.layers.empty())
       mtp_sampling::gather_capture_rows(s.probe_capture->at<std::uint16_t>() + head_probe_offsets[i],
           inputs[i].depth_probes.layers.size(), inputs[i].depth + 1, s.hidden_width,
-          s.at<mtp_sampling::Result>(i, l.result), s.at<mtp_sampling::Status>(i, l.status),
+          s.result(i), s.status(i),
           reinterpret_cast<std::uint16_t*>(inputs[i].depth_probes.output), stream);
     if (auto* features = inputs[i].capture) {
       auto* scores = s.capture->at<MtpCaptureScores>(score_offset) + capture_offsets[i];
       mtp_sampling::capture_scores(s.at<void>(i, l.target_probs), s.at<void>(i, l.draft_probs),
-          s.tokens.at<std::uint32_t>() + s.offsets[i] + 1, inputs[i].depth, kVocabulary,
+          s.ids() + s.offsets[i] + 1, inputs[i].depth, kVocabulary,
           s.compact_sizes[i], greedy ? s.at<std::uint32_t>(i, l.greedy_ids) : nullptr,
-          s.at<mtp_sampling::Status>(i, l.status), scores, stream);
+          s.status(i), scores, stream);
       check(cudaMemcpyAsync(features->target_hidden.data(), inputs[i].target_hidden,
           features->target_hidden.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost, stream),
           "capture target hidden");
@@ -950,24 +1022,21 @@ BatchOutcome Batch::run(const std::vector<BatchInput>& inputs, cudaStream_t stre
           s.capture->at<mtp_target::BFloat16>() + capture_offsets[i] * model::kAssistantHiddenSize,
           features->assistant_hidden.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost, stream),
           "capture assistant hidden");
-      check(cudaMemcpyAsync(features->draft_tokens.data(), s.tokens.at<std::uint32_t>() + s.offsets[i] + 1,
+      check(cudaMemcpyAsync(features->draft_tokens.data(), s.ids() + s.offsets[i] + 1,
           inputs[i].depth * sizeof(std::uint32_t), cudaMemcpyDeviceToHost, stream), "capture draft IDs");
       check(cudaMemcpyAsync(features->scores.data(), scores, inputs[i].depth * sizeof(MtpCaptureScores),
           cudaMemcpyDeviceToHost, stream), "capture probability scores");
     }
-    check(cudaMemcpyAsync(&statuses[i], s.at<void>(i, l.status), sizeof(statuses[i]),
-                          cudaMemcpyDeviceToHost, stream), "copy batch MTP status");
-    check(cudaMemcpyAsync(&result.verification, s.at<void>(i, l.result),
-                          sizeof(result.verification), cudaMemcpyDeviceToHost, stream),
-          "copy batch MTP verification");
-    check(cudaMemcpyAsync(result.tokens.data(), s.at<void>(i, l.output_ids),
-                          result.tokens.size() * sizeof(std::uint32_t),
-                          cudaMemcpyDeviceToHost, stream), "copy batch MTP outputs");
   }
+  check(cudaMemcpyAsync(s.host_control.data(), s.device_control.data(), c.download_bytes,
+                        cudaMemcpyDeviceToHost, stream), "download batch MTP control");
   check(cudaStreamSynchronize(stream), "complete batch MTP selection");
   for (std::size_t i = 0; i < inputs.size(); ++i) {
     auto& result = outcome.requests[i];
-    result.status = statuses[i];
+    result.status = s.host<mtp_sampling::Status>(c.status)[i];
+    result.verification = s.host<mtp_sampling::Result>(c.result)[i];
+    const auto* tokens = s.host<std::uint32_t>(c.outputs) + i * (s.max_depth + 1);
+    std::copy_n(tokens, result.tokens.size(), result.tokens.begin());
     if (result.status != mtp_sampling::Status::success) {
       result.verification = {};
       result.tokens.clear();
@@ -1007,6 +1076,25 @@ void Batch::commit_batch(const std::vector<BatchCommitInput>& inputs,
   }
   s.target->commit_batch(commits, stream);
   for (const auto& input : inputs) s.selected[input.request] = 0;
+  const unsigned vectors = s.hidden_width * sizeof(mtp_target::BFloat16) / sizeof(uint4);
+  TerminalRows rows{};
+  unsigned count = 0;
+  const auto flush = [&] {
+    if (!count) return;
+    copy_terminal_rows<<<count, 256, 0, stream>>>(rows, vectors);
+    check(cudaGetLastError(), "save batch MTP terminal hidden");
+    count = 0;
+  };
+  for (const auto& input : inputs) {
+    if (!input.terminal_hidden) continue;
+    require(reinterpret_cast<std::uintptr_t>(input.terminal_hidden) % sizeof(uint4) == 0,
+            "terminal hidden destination must be 16-byte aligned");
+    rows.source[count] = reinterpret_cast<const uint4*>(
+        hidden(input.request) + std::size_t(input.count - 1) * s.hidden_width);
+    rows.destination[count] = reinterpret_cast<uint4*>(input.terminal_hidden);
+    if (++count == kTerminalBatchEntries) flush();
+  }
+  flush();
 }
 
 const mtp_target::BFloat16* Batch::logits(std::uint32_t request) const {
@@ -1033,7 +1121,7 @@ const mtp_target::BFloat16* Batch::hidden(std::uint32_t request) const {
 }
 const std::uint32_t* Batch::output_ids(std::uint32_t request) const {
   (void)impl_->offsets.at(request);
-  return impl_->at<std::uint32_t>(request, impl_->layout.output_ids);
+  return impl_->outputs(request);
 }
 
 }  // namespace gewell::mtp_cycle

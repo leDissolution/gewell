@@ -37,13 +37,19 @@ constexpr std::size_t scale_storage_bytes(std::size_t rows,
   return ((rows + 127) / 128) * ((input_width + 63) / 64) * 512;
 }
 
+// cuBLASLt's native FP4 kernel streams wide weights ~15% faster with a
+// 64-row activation tile than with a 32-row one, so tiny wide GEMMs pad to 64.
+constexpr std::size_t padded_rows(std::size_t rows, std::size_t output_width) {
+  const auto padded = ((rows + 31) / 32) * 32;
+  return output_width >= 32768 && padded < 64 ? 64 : padded;
+}
+
 // Bounds every plan with 1..max_rows rows, including shapes that need a
 // padded BF16 output and the largest workspace used by either GEMM backend.
 constexpr std::size_t scratch_upper_bound_bytes(std::size_t max_rows,
                                                 std::size_t input_width,
                                                 std::size_t output_width) {
-  const auto padded_rows = ((max_rows + 31) / 32) * 32;
-  return padded_rows * (input_width / 2 + output_width * 2) +
+  return padded_rows(max_rows, output_width) * (input_width / 2 + output_width * 2) +
          scale_storage_bytes(max_rows, input_width) + kMaxWorkspaceBytes +
          3 * 255;
 }
@@ -58,8 +64,8 @@ constexpr std::size_t scale_offset(std::size_t row, std::size_t block,
 // Native FP4 x FP4 Tensor Core GEMM, accumulating in FP32 and returning BF16.
 // Inputs/output are contiguous row-major, Y = X @ W^T. K must be divisible
 // by 64 and N by 128. Any positive row count is supported by internal padding.
-// Construction selects a fixed SM120 MLP kernel or a cuBLASLt algorithm and
-// must occur outside capture.
+// Construction selects a fixed SM120 MLP kernel, a weight-streaming kernel for
+// at most 16 rows, or a cuBLASLt algorithm, and must occur outside capture.
 // The handle outlives the plan. A plan is not safe for simultaneous host calls.
 class Plan {
  public:
@@ -72,6 +78,8 @@ class Plan {
   Plan& operator=(const Plan&) = delete;
 
   std::size_t scratch_bytes() const;
+  // Rows the GEMM itself produces: padded_rows(rows, output_width).
+  std::uint32_t output_rows() const;
 
   // All buffers are on device and must not overlap. Scratch is 256B aligned
   // and remains valid until stream completion. It may be shared by sequential
@@ -80,10 +88,14 @@ class Plan {
   // global scale plus dynamically computed K16 scales rounded to E4M3.
   // With gelu_tanh_multiply, input is [rows,2*K] containing gate/up slices;
   // BF16(GELU(gate)) and BF16(product) rounding precede FP4 quantization.
+  // If output holds at least output_rows() rows, the GEMM writes it directly
+  // and rows past `rows` may be clobbered; otherwise exactly `rows` rows are
+  // copied out of scratch.
   void run(const __nv_bfloat16* input, Weight weight, __nv_bfloat16* output,
            void* scratch, std::size_t scratch_capacity,
            cudaStream_t stream = nullptr,
-           InputTransform transform = InputTransform::identity);
+           InputTransform transform = InputTransform::identity,
+           std::uint32_t output_capacity_rows = 0);
 
  private:
   struct Impl;

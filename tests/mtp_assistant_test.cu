@@ -64,12 +64,21 @@ void check_frozen_batch(unsigned heads, const BFloat16* query,
         actual.get() + guard + row * width});
   }
   const auto reference = expected.host();
+  // Global batches plan budgeted split counts, so only BF16 rounding of the
+  // split-merge may differ from the scalar path. Local batches stay exact.
+  const bool global = kind == AttentionKind::global;
   const auto check_output = [&] {
     const auto result = actual.host();
-    if (std::memcmp(reference.data(), result.data() + guard, reference.size() * 2) ||
+    float error = 0;
+    for (std::size_t i = 0; i < reference.size(); ++i)
+      error = std::max(error, std::abs(__bfloat162float(reference[i]) -
+                                       __bfloat162float(result[guard + i])));
+    if ((global ? !(error <= 2.0e-3F)
+                : std::memcmp(reference.data(), result.data() + guard, reference.size() * 2)) ||
         std::memcmp(sentinel.data(), result.data(), guard * 2) ||
         std::memcmp(sentinel.data(), result.data() + guard + reference.size(), guard * 2))
-      throw std::runtime_error("frozen batch differs from scalar or overwrites guards");
+      throw std::runtime_error("frozen batch differs from scalar (max_abs=" +
+                               std::to_string(error) + ") or overwrites guards");
   };
   for (auto capacity : {bytes, bytes * 32}) {
     check(cudaMemset(scratch.get() + capacity, 0xa5, 64));

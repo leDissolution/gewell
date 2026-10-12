@@ -125,10 +125,10 @@ bool run_self_tests(std::string* failure) {
            "byte contract changed");
     }
     for (const auto cap : {1U, 256U, 512U, 1024U, 2048U, 4096U}) {
-      const RuntimeGenerationScratchLayout layout(std::max(kMultimodalChunkTokens, cap));
+      const RuntimeGenerationScratchLayout layout(std::max(model::kVisionMaxSoftTokenCount, cap));
       if (generation_prefill_chunk_tokens(8193, cap) != cap ||
           generation_prefill_chunk_tokens(17, cap) != std::min(17U, cap) ||
-          layout.kRows < cap || layout.kRows < kMaxBatchRows ||
+          layout.kRows < cap || layout.kRows < model::kVisionMaxSoftTokenCount ||
           layout.kArgmax + sizeof(std::uint32_t) > layout.kBytes)
         fail("runtime chunk configuration", "chunk or workspace bounds are incorrect");
     }
@@ -654,12 +654,12 @@ bool run_self_tests(std::string* failure) {
     over_capacity_image_prompt.push_back(2);
     std::vector<std::uint32_t> over_length_image_prompt =
         maximum_image_prompt;
-    over_length_image_prompt.resize(kMultimodalChunkTokens + 1, 2);
+    over_length_image_prompt.resize(2 * model::kVisionMaxSoftTokenCount, 2);
     if (valid_image_span.begin != 1 || valid_image_span.end != 3 ||
         maximum_image_span.begin != 1 ||
         maximum_image_span.end !=
             1 + model::kVisionMaxSoftTokenCount ||
-        generation_prefill_chunk_tokens(kMultimodalChunkTokens) !=
+        generation_prefill_chunk_tokens(2 * model::kVisionMaxSoftTokenCount) !=
             kRuntimeChunkTokens ||
         !rejects_image_prompt(over_capacity_image_prompt) ||
         rejects_image_prompt(over_length_image_prompt) ||

@@ -2,8 +2,7 @@
 #include "moe_nvfp4.cuh"
 #include "bf16_activation.cuh"
 #include "gewell/models/gemma4/26b_a4b/model.h"
-#include <cub/device/device_radix_sort.cuh>
-#include <cub/block/block_scan.cuh>
+#include "cuda_pdl.cuh"
 #include <cutlass/gemm/device/gemm_grouped.h>
 #include <cutlass/gemm/kernel/default_gemm_grouped.h>
 #include <mma.h>
@@ -65,20 +64,20 @@ struct Tile { int expert, first; };
 constexpr unsigned tile_rows = 16, tile_columns = 64;
 unsigned task_capacity(unsigned rows) { return (8*rows+15)/16 + 127; }
 std::size_t metadata_bytes(unsigned rows) {
-  return (6*std::size_t(8)*rows+130)*sizeof(int)+task_capacity(rows)*sizeof(Tile);
+  return (5*std::size_t(8)*rows+130)*sizeof(int)+task_capacity(rows)*sizeof(Tile);
 }
 struct Metadata {
-  int *keys, *sorted_keys, *assignments, *sorted_assignments, *inverse, *offsets;
+  int *keys, *sorted_keys, *sorted_assignments, *inverse, *offsets;
   float* weights;
   Tile* tiles;
   int* tile_count;
   Metadata(void* base, unsigned rows) {
     auto* p = static_cast<int*>(base);
     const unsigned n = 8*rows;
-    keys = p; sorted_keys = p+n; assignments = p+2*n;
-    sorted_assignments = p+3*n; inverse = p+4*n;
-    weights = reinterpret_cast<float*>(p+5*n);
-    offsets = p+6*n;
+    keys = p; sorted_keys = p+n;
+    sorted_assignments = p+2*n; inverse = p+3*n;
+    weights = reinterpret_cast<float*>(p+4*n);
+    offsets = p+5*n;
     tiles = reinterpret_cast<Tile*>(offsets+129);
     tile_count = reinterpret_cast<int*>(tiles+task_capacity(rows));
   }
@@ -101,9 +100,8 @@ __device__ B decoded_weight(const Projection& weight, unsigned row, unsigned k, 
   const float scale=__fmul_rn(__half2float(__nv_cvt_fp8_to_halfraw(w.scales[scale_offset(row,k/16,width)],__NV_E4M3)),w.weight_scale);
   return b(__fmul_rn(k%2?values.y:values.x,scale));
 }
-__global__ void select(const B* scores, const B* scales, int* keys,
-                       int* assignments, float* weights) {
-  unsigned lane = threadIdx.x, row = blockIdx.x;
+__device__ void select_row(const B* scores, const B* scales, unsigned row, unsigned lane,
+                           int* keys, float* weights) {
   float elements[4], maximum = -INFINITY;
   for (int i = 0; i < 4; ++i) {
     elements[i] = f(scores[row*128+lane+i*32]);
@@ -152,33 +150,109 @@ __global__ void select(const B* scores, const B* scales, int* keys,
     }
   for (int i = 0; i < 8; ++i) {
     unsigned at = row*8+i;
-    keys[at] = ids[i]; weights[at] = probabilities_selected[i]; assignments[at] = at;
+    keys[at] = ids[i]; weights[at] = probabilities_selected[i];
   }
 }
-__global__ void group_offsets(const int* keys, int* offsets, unsigned assignments) {
-  unsigned expert = threadIdx.x;
-  if (expert > 128) return;
-  unsigned lo = 0, hi = assignments;
-  while (lo < hi) {
-    unsigned mid = (lo+hi)/2;
-    if (keys[mid] < int(expert)) lo = mid+1; else hi = mid;
+__global__ void select(const B* scores, const B* scales, int* keys, float* weights) {
+  select_row(scores,scales,blockIdx.x,threadIdx.x,keys,weights);
+}
+// One warp turns the 129 expert offsets into 16-row (expert, first) tiles.
+__device__ void write_tiles(const int* offsets, unsigned lane, Metadata m) {
+  unsigned counts[4], total = 0;
+  for (unsigned i = 0; i < 4; ++i) {
+    const unsigned e = lane*4+i;
+    counts[i] = (offsets[e+1]-offsets[e]+tile_rows-1)/tile_rows;
+    total += counts[i];
   }
-  offsets[expert] = lo;
+  unsigned first = total;
+  for (unsigned d = 1; d < 32; d *= 2) {
+    const unsigned v = __shfl_up_sync(0xffffffff,first,d);
+    if (lane >= d) first += v;
+  }
+  if (lane == 31) *m.tile_count = first;
+  first -= total;
+  for (unsigned i = 0; i < 4; ++i)
+    for (unsigned c = 0; c < counts[i]; ++c)
+      m.tiles[first++] = {int(lane*4+i),offsets[lane*4+i]+int(c*tile_rows)};
 }
-__global__ void make_tiles(const int* offsets, Tile* tiles, int* tile_count) {
-  using Scan = cub::BlockScan<unsigned,128>;
-  __shared__ Scan::TempStorage scratch;
-  const unsigned expert = threadIdx.x;
-  const unsigned count = (offsets[expert+1]-offsets[expert]+tile_rows-1)/tile_rows;
-  unsigned first, total;
-  Scan(scratch).ExclusiveSum(count,first,total);
-  for (unsigned i = 0; i < count; ++i)
-    tiles[first+i] = {int(expert),int(offsets[expert]+i*tile_rows)};
-  if (!expert) *tile_count = total;
+constexpr unsigned route_rows = 32;
+// Small batches replace select and the sort kernel with one launch. Ranking
+// by (expert, assignment) gives the stable sort order.
+__global__ void __launch_bounds__(32*route_rows) route(const B* scores, const B* scales,
+                                                      unsigned rows, Metadata m) {
+  __shared__ int keys[8*route_rows];
+  __shared__ int offsets[129];
+  const unsigned t = threadIdx.x, n = 8*rows;
+  cuda_detail::pdl_wait();
+  cuda_detail::pdl_trigger();
+  select_row(scores,scales,t/32,t%32,m.keys,m.weights);
+  __syncthreads();
+  for (unsigned i = t; i < n; i += blockDim.x) keys[i] = m.keys[i];
+  __syncthreads();
+  for (unsigned i = t; i < n; i += blockDim.x) {
+    const int key = keys[i];
+    unsigned position = 0;
+    for (unsigned j = 0; j < n; ++j) position += keys[j] < key || (keys[j] == key && j < i);
+    m.sorted_keys[position] = key; m.sorted_assignments[position] = i; m.inverse[i] = position;
+  }
+  for (unsigned e = t; e <= 128; e += blockDim.x) {
+    int below = 0;
+    for (unsigned j = 0; j < n; ++j) below += keys[j] < int(e);
+    offsets[e] = m.offsets[e] = below;
+  }
+  __syncthreads();
+  if (t < 32) write_tiles(offsets,t,m);
 }
-__global__ void invert(const int* assignments, int* inverse, unsigned n) {
-  unsigned i = blockIdx.x*256+threadIdx.x;
-  if (i < n) inverse[assignments[i]] = i;
+// Stable counting sort of n assignments by expert, plus offsets, tiles and
+// the inverse permutation, in one block. Each 1024-assignment chunk ranks
+// equal keys within a warp (match_any), then across warps in warp order.
+constexpr unsigned sort_threads = 1024;
+__global__ void __launch_bounds__(sort_threads) sort_assignments(unsigned n, Metadata m) {
+  __shared__ int counts[32][128];
+  __shared__ int offsets[129], next[128];
+  const unsigned t = threadIdx.x, lane = t%32, warp = t/32;
+  cuda_detail::pdl_wait();
+  cuda_detail::pdl_trigger();
+  if (t < 128) next[t] = 0;
+  __syncthreads();
+  for (unsigned i = t; i < n; i += sort_threads) atomicAdd(&next[m.keys[i]],1);
+  __syncthreads();
+  if (t < 32) {
+    int sizes[4], total = 0;
+    for (unsigned i = 0; i < 4; ++i) { sizes[i] = next[t*4+i]; total += sizes[i]; }
+    int first = total;
+    for (unsigned d = 1; d < 32; d *= 2) {
+      const int v = __shfl_up_sync(0xffffffff,first,d);
+      if (t >= d) first += v;
+    }
+    first -= total;
+    for (unsigned i = 0; i < 4; ++i) { offsets[t*4+i] = m.offsets[t*4+i] = first; first += sizes[i]; }
+    if (t == 31) offsets[128] = m.offsets[128] = first;
+  }
+  __syncthreads();
+  if (t < 128) next[t] = offsets[t];
+  if (t < 32) write_tiles(offsets,t,m);
+  for (unsigned base = 0; base < n; base += sort_threads) {
+    const unsigned i = base+t;
+    const int key = i < n ? m.keys[i] : 128;
+    for (unsigned j = t; j < 32*128; j += sort_threads) counts[j/128][j%128] = 0;
+    __syncthreads();
+    const unsigned peers = __match_any_sync(0xffffffff,key);
+    const unsigned below = __popc(peers & ((1u << lane)-1));
+    if (key < 128 && !below) counts[warp][key] = __popc(peers);
+    __syncthreads();
+    if (t < 128) {
+      int running = next[t];
+      for (unsigned w = 0; w < 32; ++w) { const int c = counts[w][t]; counts[w][t] = running; running += c; }
+      next[t] = running;
+    }
+    __syncthreads();
+    if (key < 128) {
+      const int position = counts[warp][key]+int(below);
+      m.sorted_keys[position] = key; m.sorted_assignments[position] = int(i); m.inverse[i] = position;
+    }
+    __syncthreads();
+  }
 }
 __global__ void gather(const B* input, B* expanded, const int* assignments, unsigned n) {
   unsigned i = blockIdx.x*256+threadIdx.x;
@@ -251,14 +325,10 @@ __global__ void grouped_fp8(const B* input, const ExpertWeights* weights, B* out
 }
 // Two adjacent lanes own one K16 activation block. Quantize with the same
 // operation order and approximate reciprocal recipe as nvfp4::Plan.
-__device__ unsigned pack_fp4(const B* input, unsigned row, unsigned end,
-                             unsigned width, unsigned k, float inverse_scale, unsigned& scale) {
-  float values[8], maximum=0.f;
+__device__ unsigned pack_values(const float (&values)[8], float inverse_scale, unsigned& scale) {
+  float maximum=0.f;
   #pragma unroll
-  for (unsigned i=0;i<8;++i) {
-    values[i]=row<end?f(input[row*width+k+i]):0.f;
-    maximum=fmaxf(maximum,fabsf(values[i]));
-  }
+  for (unsigned i=0;i<8;++i) maximum=fmaxf(maximum,fabsf(values[i]));
   maximum=fmaxf(maximum,__shfl_xor_sync(0xffffffff,maximum,1,2));
   scale=__nv_cvt_float_to_fp8(inverse_scale*(maximum*reciprocal_approximate(6.f)),__NV_SATFINITE,__NV_E4M3);
   const float sf=__half2float(__nv_cvt_fp8_to_halfraw(scale,__NV_E4M3));
@@ -270,6 +340,19 @@ __device__ unsigned pack_fp4(const B* input, unsigned row, unsigned end,
                                            __NV_E2M1,cudaRoundNearest))<<(8*i);
   return packed;
 }
+__device__ unsigned pack_fp4(const B* input, unsigned row, unsigned end,
+                             unsigned width, unsigned k, float inverse_scale, unsigned& scale) {
+  float values[8];
+  #pragma unroll
+  for (unsigned i=0;i<8;++i) values[i]=row<end?f(input[row*width+k+i]):0.f;
+  return pack_values(values,inverse_scale,scale);
+}
+__device__ void load8(const B* input, float (&values)[8]) {
+  const uint4 raw=*reinterpret_cast<const uint4*>(input);
+  const auto* h=reinterpret_cast<const B*>(&raw);
+  #pragma unroll
+  for (unsigned i=0;i<8;++i) values[i]=f(h[i]);
+}
 __device__ void mma_fp4(float* d,const unsigned* a,unsigned b0,unsigned b1,unsigned sa,unsigned sb) {
   asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {0,0}, {%11}, {0,0};"
@@ -278,29 +361,79 @@ __device__ void mma_fp4(float* d,const unsigned* a,unsigned b0,unsigned b1,unsig
 }
 // Quantize each sorted assignment once per projection. Gate and up keep
 // independent input scales; down reuses this scratch after activation.
-template<bool GateUp,bool Swizzled=false>
-__global__ void quantize_fp4(const B* input,const ExpertWeights* weights,const int* experts,
-                             unsigned n,std::uint8_t* packed,std::uint8_t* scales,
-                             const int* offsets=nullptr,unsigned scale_rows=0) {
+// Non-null sources gather token rows (assignment/8) directly from the input.
+template<bool GateUp>
+__global__ void quantize_fp4(const B* input,const int* sources,const ExpertWeights* weights,const int* experts,
+                             unsigned n,std::uint8_t* packed,std::uint8_t* scales) {
   constexpr unsigned K=GateUp?kHiddenSize:kExpertMlpSize;
   const unsigned row=blockIdx.y,part=blockIdx.z,k=(blockIdx.x*blockDim.x+threadIdx.x)*8;
+  cuda_detail::pdl_wait();
+  cuda_detail::pdl_trigger();
   const auto& w=weights[experts[row]];
   const auto& projection=GateUp?(part?w.up:w.gate):w.down;
   if (projection.storage!=StorageType::nvfp4_w4a4) return;
+  const unsigned source=sources?sources[row]/8:row;
   unsigned scale;
-  const auto value=pack_fp4(input,row,k<K?n:0,K,k,1.f/projection.nvfp4.input_scale,scale);
+  const auto value=pack_fp4(input+std::size_t(source)*K,0,k<K?1:0,K,k,1.f/projection.nvfp4.input_scale,scale);
   if (k<K) {
     *reinterpret_cast<unsigned*>(packed+(std::size_t(part)*n+row)*(K/2)+k/2)=value;
-    if (k%16==0) {
-      if constexpr(Swizzled) {
-        // Each expert gets a 128-row aligned scale region. Adding one block
-        // per preceding expert leaves room for every partial final block.
-        const unsigned expert=experts[row],first=offsets[expert];
-        scales[(std::size_t(part)*scale_rows+(first/128+expert)*128)*(K/16)+
-            scale_offset(row-first,k/16,K)]=scale;
-      } else scales[(std::size_t(part)*n+row)*(K/16)+k/16]=scale;
-    }
+    if (k%16==0) scales[(std::size_t(part)*n+row)*(K/16)+k/16]=scale;
   }
+}
+// Swizzled scales give each expert a 128-row aligned region. Adding one block
+// per preceding expert leaves room for every partial final block.
+template<unsigned K>
+__device__ void store_swizzled(std::uint8_t* packed,std::uint8_t* scales,unsigned part,unsigned n,
+                               unsigned scale_rows,unsigned row,unsigned expert,unsigned first,
+                               unsigned k,unsigned value,unsigned scale) {
+  *reinterpret_cast<unsigned*>(packed+(std::size_t(part)*n+row)*(K/2)+k/2)=value;
+  if (k%16==0)
+    scales[(std::size_t(part)*scale_rows+(first/128+expert)*128)*(K/16)+scale_offset(row-first,k/16,K)]=scale;
+}
+// One block per sorted assignment; gate and up quantize the same gathered row.
+__global__ void __launch_bounds__(kHiddenSize/8) quantize_gate_up(const B* input,const int* sources,
+    const ExpertWeights* weights,const int* experts,unsigned n,std::uint8_t* packed,std::uint8_t* scales,
+    const int* offsets,unsigned scale_rows) {
+  const unsigned row=blockIdx.x,k=threadIdx.x*8,expert=experts[row];
+  const auto& w=weights[expert];
+  float values[8];
+  load8(input+std::size_t(sources[row]/8)*kHiddenSize+k,values);
+  const unsigned first=offsets[expert];
+  #pragma unroll
+  for (unsigned part=0;part<2;++part) {
+    const auto& projection=part?w.up:w.gate;
+    if (projection.storage!=StorageType::nvfp4_w4a4) continue;
+    unsigned scale;
+    const auto value=pack_values(values,1.f/projection.nvfp4.input_scale,scale);
+    store_swizzled<kHiddenSize>(packed,scales,part,n,scale_rows,row,expert,first,k,value,scale);
+  }
+}
+// Three warps per assignment row. Activate computes the BF16 GELU-tanh
+// product from gate_up directly instead of reading an activated copy.
+constexpr unsigned kDownThreads=96,kDownRows=4;
+template<bool Activate>
+__global__ void __launch_bounds__(kDownThreads*kDownRows) quantize_down(const B* input,
+    const ExpertWeights* weights,const int* experts,unsigned n,std::uint8_t* packed,std::uint8_t* scales,
+    const int* offsets,unsigned scale_rows) {
+  constexpr unsigned K=kExpertMlpSize;
+  const unsigned row=blockIdx.x*kDownRows+threadIdx.x/kDownThreads,k=threadIdx.x%kDownThreads*8;
+  if (row>=n) return;
+  const unsigned expert=experts[row];
+  const auto& projection=weights[expert].down;
+  if (projection.storage!=StorageType::nvfp4_w4a4) return;
+  float values[8]={};
+  if (k<K) {
+    if constexpr (Activate) {
+      float up[8];
+      load8(input+std::size_t(row)*2*K+k,values);
+      load8(input+std::size_t(row)*2*K+K+k,up);
+      #pragma unroll
+      for (unsigned i=0;i<8;++i) values[i]=f(b(gewell::detail::gelu_tanh_multiply_bf16(values[i],up[i])));
+    } else load8(input+std::size_t(row)*K+k,values);
+  }
+  unsigned scale;
+  const auto value=pack_values(values,1.f/projection.nvfp4.input_scale,scale);
+  if (k<K) store_swizzled<K>(packed,scales,0,n,scale_rows,row,expert,offsets[expert],k,value,scale);
 }
 __device__ unsigned packed_word(const std::uint8_t* input,unsigned row,unsigned end,unsigned width,unsigned offset) {
   return row<end?*reinterpret_cast<const unsigned*>(input+std::size_t(row)*width+offset):0;
@@ -310,6 +443,8 @@ template<bool GateUp>
 __global__ void grouped_fp4(const std::uint8_t* input,const std::uint8_t* scales,unsigned n,
                             const ExpertWeights* weights,B* output,const int* offsets,
                             const Tile* tiles,const int* tile_count) {
+  cuda_detail::pdl_wait();
+  cuda_detail::pdl_trigger();
   if(blockIdx.y>=*tile_count) return;
   constexpr unsigned K=GateUp?kHiddenSize:kExpertMlpSize;
   constexpr unsigned N=GateUp?2*kExpertMlpSize:kHiddenSize;
@@ -324,6 +459,9 @@ __global__ void grouped_fp4(const std::uint8_t* input,const std::uint8_t* scales
   input+=std::size_t(part)*n*(K/2);
   scales+=std::size_t(part)*n*(K/16);
   float accum[8]{};
+  // Keep several K steps of weight loads in flight; few warps run per SM.
+  // Factors measured on single-row decode.
+  #pragma unroll (GateUp ? 2 : 4)
   for(unsigned k=0;k<K;k+=64) {
     const unsigned kk=k+(lane%4)*8;
     unsigned a[4]={packed_word(input,row,end,K/2,kk/2),
@@ -437,6 +575,8 @@ __global__ void small_linear(const B* input, const ExpertWeights* weights, B* ou
   }
 }
 __global__ void activate(const B* gate_up, B* product, unsigned n) {
+  cuda_detail::pdl_wait();
+  cuda_detail::pdl_trigger();
   unsigned i = blockIdx.x*256+threadIdx.x;
   if (i < n*kExpertMlpSize) {
     unsigned row = i/kExpertMlpSize, d = i%kExpertMlpSize;
@@ -444,6 +584,8 @@ __global__ void activate(const B* gate_up, B* product, unsigned n) {
   }
 }
 __global__ void reduce(const B* down, const int* inverse, const float* weights, B* output, unsigned rows) {
+  cuda_detail::pdl_wait();
+  cuda_detail::pdl_trigger();
   unsigned i = blockIdx.x*256+threadIdx.x;
   if (i >= rows*kHiddenSize) return;
   unsigned row = i/kHiddenSize, d = i%kHiddenSize;
@@ -455,7 +597,7 @@ __global__ void reduce(const B* down, const int* inverse, const float* weights, 
   output[i] = sum;
 }
 unsigned checked_rows(unsigned rows) {
-  if (!rows || rows > 4096) throw std::invalid_argument("MoE capacity must be in 1..4096");
+  if (!rows || rows > kMaxForwardRows) throw std::invalid_argument("MoE capacity exceeds the forward row limit");
   return rows;
 }
 }
@@ -467,10 +609,6 @@ MoeWorkspace::MoeWorkspace(unsigned rows)
       quantized_(std::size_t(8)*rows*kHiddenSize+2*(rows>=16?((8*rows+127)/128+128)*128:8*rows)*(kHiddenSize/16)),
       grouped_(sizeof(GroupedArguments)),grouped_blocks_(GroupedBf16::sufficient()) {
   if (!grouped_blocks_) throw std::runtime_error("26B grouped BF16 GEMM has no available blocks");
-  Metadata m(metadata_.data(),max_rows_);
-  check_cuda(cub::DeviceRadixSort::SortPairs(nullptr,sort_bytes_,m.keys,m.sorted_keys,
-      m.assignments,m.sorted_assignments,8*rows,0,7),"size MoE sort");
-  sort_scratch_ = std::make_unique<cuda_detail::DeviceAllocation>(sort_bytes_);
   if (rows>=16) grouped_fp4_ = std::make_unique<GroupedNvfp4>();
 }
 MoeWorkspace::~MoeWorkspace() = default;
@@ -478,12 +616,12 @@ void MoeWorkspace::dispatch(const B* scores, const B* scales, unsigned rows, cud
   if (rows > max_rows_) throw std::invalid_argument("MoE rows exceed workspace");
   if (!rows) return;
   Metadata m(metadata_.data(),max_rows_);
-  select<<<rows,32,0,stream>>>(scores,scales,m.keys,m.assignments,m.weights);
-  check_cuda(cub::DeviceRadixSort::SortPairs(sort_scratch_->data(),sort_bytes_,m.keys,m.sorted_keys,
-      m.assignments,m.sorted_assignments,8*rows,0,7,stream),"sort MoE assignments");
-  group_offsets<<<1,256,0,stream>>>(m.sorted_keys,m.offsets,8*rows);
-  make_tiles<<<1,128,0,stream>>>(m.offsets,m.tiles,m.tile_count);
-  invert<<<(8*rows+255)/256,256,0,stream>>>(m.sorted_assignments,m.inverse,8*rows);
+  if (rows <= route_rows) {
+    cuda_detail::launch_pdl(route,1,32*rows,stream,scores,scales,rows,m);
+  } else {
+    select<<<rows,32,0,stream>>>(scores,scales,m.keys,m.weights);
+    cuda_detail::launch_pdl(sort_assignments,1,sort_threads,stream,8*rows,m);
+  }
   check_cuda(cudaGetLastError(),"MoE dispatch");
 }
 void MoeWorkspace::run(const B* input, const B* scores, const B* scales,
@@ -500,10 +638,11 @@ void MoeWorkspace::run(const B* input, const B* scores, const B* scales,
   const bool staged_fp4=rows>=16;
   auto* gate_scales=packed+std::size_t(n)*kHiddenSize;
   auto* down_scales=packed+std::size_t(n)*kExpertMlpSize/2;
-  gather<<<(n*kHiddenSize+255)/256,256,0,stream>>>(input,expanded,m.sorted_assignments,n);
+  if (has_bf16 || has_fp8 || (has_nvfp4 && !fp4))
+    gather<<<(n*kHiddenSize+255)/256,256,0,stream>>>(input,expanded,m.sorted_assignments,n);
   if (has_nvfp4 && fp4) {
-    if (staged_fp4) quantize_fp4<true,true><<<dim3((kHiddenSize/8+127)/128,n,2),128,0,stream>>>(expanded,weights,m.sorted_keys,n,packed,gate_scales,m.offsets,scale_rows);
-    else quantize_fp4<true><<<dim3((kHiddenSize/8+127)/128,n,2),128,0,stream>>>(expanded,weights,m.sorted_keys,n,packed,gate_scales);
+    if (staged_fp4) quantize_gate_up<<<n,kHiddenSize/8,0,stream>>>(input,m.sorted_assignments,weights,m.sorted_keys,n,packed,gate_scales,m.offsets,scale_rows);
+    else cuda_detail::launch_pdl(quantize_fp4<true>,dim3((kHiddenSize/8+127)/128,n,2),128,stream,input,m.sorted_assignments,weights,m.sorted_keys,n,packed,gate_scales);
   }
   if (has_bf16 && rows <= 32) small_linear<true><<<dim3(1408/32,n),256,0,stream>>>(expanded,weights,gate_up,m.sorted_keys,m.offsets);
   if (has_bf16 && rows >= 8 && rows <= 32) small_linear<true,4><<<dim3(1408/32,n),256,0,stream>>>(expanded,weights,gate_up,m.sorted_keys,m.offsets);
@@ -512,13 +651,17 @@ void MoeWorkspace::run(const B* input, const B* scores, const B* scales,
   if (has_fp8) grouped_fp8<true><<<dim3(1408/tile_columns,tasks),128,0,stream>>>(expanded,weights,gate_up,m.offsets,m.tiles,m.tile_count);
   if (has_nvfp4 && fp4) {
     if (staged_fp4) grouped_fp4_->gate_up.run(packed,gate_scales,n,scale_rows,weights,gate_up,m.offsets,stream);
-    else grouped_fp4<true><<<dim3(1408/tile_columns,tasks),128,0,stream>>>(packed,gate_scales,n,weights,gate_up,m.offsets,m.tiles,m.tile_count);
+    else cuda_detail::launch_pdl(grouped_fp4<true>,dim3(1408/tile_columns,tasks),128,stream,packed,gate_scales,n,weights,gate_up,m.offsets,m.tiles,m.tile_count);
   }
-  activate<<<(n*704+255)/256,256,0,stream>>>(gate_up,activated,n);
+  // The staged FP4 down quantization activates gate_up itself.
+  const bool fused_activation=has_nvfp4 && fp4 && staged_fp4 && !has_bf16 && !has_fp8;
+  if (!fused_activation) cuda_detail::launch_pdl(activate,(n*704+255)/256,256,stream,gate_up,activated,n);
   // Input gather is dead after gate/up; reuse it for the wider down projection.
   if (has_nvfp4 && fp4) {
-    if (staged_fp4) quantize_fp4<false,true><<<dim3((kExpertMlpSize/8+127)/128,n),128,0,stream>>>(activated,weights,m.sorted_keys,n,packed,down_scales,m.offsets,scale_rows);
-    else quantize_fp4<false><<<dim3((kExpertMlpSize/8+127)/128,n),128,0,stream>>>(activated,weights,m.sorted_keys,n,packed,down_scales);
+    const dim3 blocks((n+kDownRows-1)/kDownRows);
+    if (fused_activation) quantize_down<true><<<blocks,kDownThreads*kDownRows,0,stream>>>(gate_up,weights,m.sorted_keys,n,packed,down_scales,m.offsets,scale_rows);
+    else if (staged_fp4) quantize_down<false><<<blocks,kDownThreads*kDownRows,0,stream>>>(activated,weights,m.sorted_keys,n,packed,down_scales,m.offsets,scale_rows);
+    else cuda_detail::launch_pdl(quantize_fp4<false>,dim3((kExpertMlpSize/8+127)/128,n),128,stream,activated,nullptr,weights,m.sorted_keys,n,packed,down_scales);
   }
   if (has_bf16 && rows <= 32) small_linear<false><<<dim3(2816/32,n),256,0,stream>>>(activated,weights,expanded,m.sorted_keys,m.offsets);
   if (has_bf16 && rows >= 8 && rows <= 32) small_linear<false,4><<<dim3(2816/32,n),256,0,stream>>>(activated,weights,expanded,m.sorted_keys,m.offsets);
@@ -527,19 +670,23 @@ void MoeWorkspace::run(const B* input, const B* scores, const B* scales,
   if (has_fp8) grouped_fp8<false><<<dim3(2816/tile_columns,tasks),128,0,stream>>>(activated,weights,expanded,m.offsets,m.tiles,m.tile_count);
   if (has_nvfp4 && fp4) {
     if (staged_fp4) grouped_fp4_->down.run(packed,down_scales,n,scale_rows,weights,expanded,m.offsets,stream);
-    else grouped_fp4<false><<<dim3(2816/tile_columns,tasks),128,0,stream>>>(packed,down_scales,n,weights,expanded,m.offsets,m.tiles,m.tile_count);
+    else cuda_detail::launch_pdl(grouped_fp4<false>,dim3(2816/tile_columns,tasks),128,stream,packed,down_scales,n,weights,expanded,m.offsets,m.tiles,m.tile_count);
   }
-  reduce<<<(rows*2816+255)/256,256,0,stream>>>(expanded,m.inverse,m.weights,output,rows);
+  if (output) cuda_detail::launch_pdl(reduce,(rows*2816+255)/256,256,stream,expanded,m.inverse,m.weights,output,rows);
   check_cuda(cudaGetLastError(),"grouped experts");
 }
 std::size_t MoeWorkspace::bytes() const {
   return routing_bytes()+projection_bytes()+reduction_bytes();
 }
 std::size_t MoeWorkspace::routing_bytes() const {
-  return metadata_.size()+grouped_.size()+sort_scratch_->size()+(grouped_fp4_?grouped_fp4_->bytes():0);
+  return metadata_.size()+grouped_.size()+(grouped_fp4_?grouped_fp4_->bytes():0);
 }
 const int* MoeWorkspace::selected_experts() const { return Metadata(metadata_.data(),max_rows_).keys; }
 const float* MoeWorkspace::routing_weights() const { return Metadata(metadata_.data(),max_rows_).weights; }
 const int* MoeWorkspace::offsets() const { return Metadata(metadata_.data(),max_rows_).offsets; }
 const int* MoeWorkspace::sorted_assignments() const { return Metadata(metadata_.data(),max_rows_).sorted_assignments; }
+MoeWorkspace::Reduction MoeWorkspace::reduction() const {
+  const Metadata m(metadata_.data(),max_rows_);
+  return {static_cast<const B*>(expanded_.data()),m.inverse,m.weights};
+}
 }

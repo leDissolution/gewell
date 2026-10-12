@@ -12,7 +12,7 @@
 
 namespace gewell::mtp_sampling {
 
-inline constexpr std::uint32_t kMaxDraftTokens = 1'279;
+inline constexpr std::uint32_t kMaxDraftTokens = 4'095;
 
 // Packed token masks use little bit order within each uint32 word. Set bits
 // permit tokens; padding bits beyond vocabulary_size are ignored.
@@ -131,6 +131,40 @@ void verify_compact_sequence(
     const float* accept_uniforms, const float* final_uniform,
     std::uint32_t* output_ids, Result* result, Status* status,
     cudaStream_t stream = nullptr);
+
+struct CompactSampleInput {
+  const TokenProbability* probs{};
+  std::uint32_t row_size{};
+  const float* uniform{};
+  std::uint32_t* output_token{};
+  Status* status{};
+};
+
+// Independent rows with sample_compact_distribution's draw. Rows that fail,
+// or whose status was already an error, publish token 0 so queued embedding
+// lookups stay in range until the host checks status.
+void sample_compact_distributions(
+    const std::vector<CompactSampleInput>& inputs,
+    std::uint32_t vocabulary_size, cudaStream_t stream = nullptr);
+
+struct CompactVerificationInput {
+  const TokenProbability* target{};
+  const TokenProbability* draft{};
+  const std::uint32_t* draft_ids{};
+  std::uint32_t draft_count{};
+  std::uint32_t row_size{};
+  const float* accept_uniforms{};
+  const float* final_uniform{};
+  std::uint32_t* output_ids{};
+  Result* result{};
+  Status* status{};
+};
+
+// Independent sequences with verify_compact_sequence's semantics. Each entry
+// needs its own status, result and output storage.
+void verify_compact_sequences(
+    const std::vector<CompactVerificationInput>& inputs,
+    std::uint32_t vocabulary_size, cudaStream_t stream = nullptr);
 void summarize_compact_logprobs(
     const TokenProbability* probs, const std::uint32_t* selected_ids,
     std::uint32_t row_count, std::uint32_t row_size,

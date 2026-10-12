@@ -91,7 +91,9 @@ class RuntimeBackend final : public runtime::ExecutionBackend {
   void end_step(std::string_view op) override { execution_.end_step(op); }
   float elapsed(std::string_view op) const override { return execution_.elapsed(op); }
   std::vector<bool> prefill_batch(const std::vector<runtime::BatchPrefillInput>& inputs,
-      const std::function<bool(std::size_t)>& continue_prefill) override {
+      const std::function<bool(std::size_t)>& continue_prefill,
+      const std::vector<runtime::BatchDecodeInput>& decode) override {
+    if (!decode.empty()) fail("prefill", "31B does not support fused decode");
     std::size_t feature_bytes = 0;
     for (const auto& input : inputs)
       if (input.image) feature_bytes += std::size_t(input.rows) * model::kHiddenSize * sizeof(BFloat16);
@@ -196,7 +198,9 @@ class RuntimeBackend final : public runtime::ExecutionBackend {
         top, static_cast<TokenLogprobs*>(execution_.device_logprobs->data()) + row, mask);
   }
   void check_constraint_sampling() override { execution_.engine->check_constraint_sampling(); }
-  runtime::BatchMtpOutcome run_batch_mtp(const std::vector<runtime::BatchMtpInput>& inputs) override {
+  runtime::BatchMtpOutcome run_batch_mtp(const std::vector<runtime::BatchMtpInput>& inputs,
+      const std::vector<runtime::BatchPrefillInput>& prefill, const std::function<bool(std::size_t)>&) override {
+    if (!prefill.empty()) fail("MTP", "31B does not support fused prefill");
     std::vector<BatchMtpInput> proposals;
     proposals.reserve(inputs.size());
     for (const auto& input : inputs) {
@@ -279,7 +283,7 @@ class RuntimeBackend final : public runtime::ExecutionBackend {
   const WeightArena& weights_;
   const nvfp4::ActivationPolicy policy_;
   const runtime::BackendLimits limits_{model::kVocabSize, primitives::kMaxContextTokenCount,
-      kMaxBatchRows, mtp_target::kMaxDepth, mtp_target::kMaxDepth + 1,
+      kMaxBatchRows, mtp_target::kMaxDepth, mtp_target::kMaxVerifierRows,
       kMaxPrefillChunkTokens, kMaxPrefillBatchTokens, kLocalWindowTokens, kGenerationLogitRowBytes,
       {kGenerationStopTokenIds.begin(), kGenerationStopTokenIds.end()}, model::kVisionMaxSoftTokenCount,
       {model::kHiddenSize, model::kAssistantHiddenSize, model::kLayerCount, {4, 12, 24, 40, 56}}};

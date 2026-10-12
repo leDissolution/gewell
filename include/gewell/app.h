@@ -8,7 +8,6 @@
 #include "gewell/kv_cache.h"
 
 #include "gewell/nvfp4_policy.h"
-#include "gewell/models/gemma4/31b/sm120/execution_config.h"
 #include "gewell/models/gemma4/image_processor.h"
 
 #include <cstdint>
@@ -35,8 +34,8 @@ struct RuntimeSettings {
   std::uint32_t mtp_stats_window{64};
   MtpCaptureSettings mtp_capture;
   MtpHeadSettings mtp_head;
-  std::uint32_t prefill_chunk_tokens{gemma4_31b::sm120::kDefaultPrefillChunkTokens};
-  std::uint32_t prefill_batch_tokens{gemma4_31b::sm120::kDefaultPrefillBatchTokens};
+  // Zero selects the loaded model's default.
+  std::uint32_t prefill_chunk_tokens{}, prefill_batch_tokens{};
   std::uint32_t prefill_budget_tokens{};
   // All cache sizes are MiB. The GPU budget is deliberately required for the
   // persistent serving path; the remaining values have the documented
@@ -62,8 +61,8 @@ struct GenerationSettings {
   std::uint32_t mtp_stats_window{64};
   MtpCaptureSettings mtp_capture;
   MtpHeadSettings mtp_head;
-  std::uint32_t prefill_chunk_tokens{gemma4_31b::sm120::kDefaultPrefillChunkTokens};
-  std::uint32_t prefill_batch_tokens{gemma4_31b::sm120::kDefaultPrefillBatchTokens};
+  // Zero selects the loaded model's default.
+  std::uint32_t prefill_chunk_tokens{}, prefill_batch_tokens{};
   std::uint32_t prefill_budget_tokens{};
   float temperature{};
   float top_p{1.0F};
@@ -98,8 +97,8 @@ int run_generate_batch(const std::string& artifact_path,
                        const std::string& qdq_mask_path = {},
                        std::uint32_t mtp_depth = 0,
                        const std::string& events_path = {},
-                       std::uint32_t prefill_chunk_tokens = gemma4_31b::sm120::kDefaultPrefillChunkTokens,
-                       std::uint32_t prefill_batch_tokens = gemma4_31b::sm120::kDefaultPrefillBatchTokens,
+                       std::uint32_t prefill_chunk_tokens = 0,
+                       std::uint32_t prefill_batch_tokens = 0,
                        nvfp4::ActivationPolicy nvfp4_activation_policy = nvfp4::ActivationPolicy::always,
                        kv_cache::Format local_kv_format = kv_cache::Format::bf16,
                        kv_cache::Format global_kv_format = kv_cache::Format::bf16,

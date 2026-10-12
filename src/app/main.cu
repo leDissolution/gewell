@@ -2,6 +2,7 @@
 #include "gewell/console.h"
 #include "gewell/models/gemma4/31b/artifact.h"
 #include "gewell/models/gemma4/31b/model.h"
+#include "gewell/models/gemma4/31b/sm120/execution_config.h"
 #include "gewell/http_server.h"
 #include "gewell/embedding_server.h"
 #include "gewell/app.h"
@@ -11,6 +12,7 @@
 #include "gewell/models/gemma4/31b/serving_assets.h"
 #include "gewell/models/gemma4/26b_a4b/serving_assets.h"
 #include "gewell/vision_engine.h"
+#include "gewell/mtp_sampling.h"
 
 #include <cublasLt.h>
 #include <cuda_runtime.h>
@@ -74,9 +76,9 @@ std::uint32_t parse_mtp_depth(std::string_view text, std::string_view option = "
   std::uint32_t value = 0;
   const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
   if (text.empty() || parsed.ec != std::errc{} ||
-      parsed.ptr != text.data() + text.size() || value > 1279) {
-    throw std::runtime_error(
-        std::string(option) + " must be an integer in 0..1279");
+      parsed.ptr != text.data() + text.size() || value > gewell::mtp_sampling::kMaxDraftTokens) {
+    throw std::runtime_error(std::string(option) + " must be an integer in 0.." +
+                             std::to_string(gewell::mtp_sampling::kMaxDraftTokens));
   }
   return value;
 }
@@ -97,8 +99,8 @@ std::uint32_t parse_prefill_chunk_tokens(std::string_view text) {
 
 std::uint32_t parse_prefill_batch_tokens(std::string_view text) {
   const auto value = parse_positive_u32(text, "--prefill-batch-tokens");
-  if (value > gewell::gemma4_31b::sm120::kMaxPrefillBatchTokens)
-    throw std::runtime_error("--prefill-batch-tokens must be in 1..4096");
+  if (value > gewell::gemma4_31b::sm120::kMaxRequestedPrefillBatchTokens)
+    throw std::runtime_error("--prefill-batch-tokens must be in 1..8192");
   return value;
 }
 
@@ -524,7 +526,7 @@ Options
                                      accepted before or after the command
   --assistant PATH                   Original assistant model.safetensors; loaded only for positive MTP depth
   --vision PATH                      Extracted vision + projector safetensors; omission disables image input
-  --mtp-depth N                      Maximum proposal depth, 0..1279 (default 0 disables MTP);
+  --mtp-depth N                      Maximum proposal depth, 0..4095 (default 0 disables MTP);
                                      warns and falls back to 0 without --assistant
   --mtp-min-depth N                  Minimum adaptive proposal depth (default 0, <= --mtp-depth)
   --decode-width N                   Target pending + proposal rows per decode batch;
@@ -540,8 +542,8 @@ Options
   --mtp-capture-every N              Capture approximately 1/N MTP rounds (default 32, positive)
   --mtp-capture-max-samples N        Capture attempts per launch (default 250000, positive)
   --mtp-capture-layers LIST          Completed target layers to probe (loaded model defaults/bounds)
-  --prefill-chunk-tokens N            Per-prompt text chunk cap, 1..4096 (default 1024)
-  --prefill-batch-tokens N            Combined text GEMM rows, 1..4096 (default 2048, >= chunk cap)
+  --prefill-chunk-tokens N            Per-prompt text chunk cap, 1..4096 (default 26B 4096, 31B 1024)
+  --prefill-batch-tokens N            Combined text GEMM rows, 1..8192 (26B; 31B 4096; default 26B 4096, 31B 2048, >= chunk cap)
   --prefill-budget-tokens N           Prefill tokens between batch decodes (0: each forward/head)
   --nvfp4-activation-policy POLICY   always (default) or prefill; prefill keeps NVFP4 decode/MTP activations BF16
   --attention-local-compute bf16|fp8 Local text attention, including MTP (default bf16)
@@ -579,7 +581,7 @@ Generation options (before generate/caption)
   --temperature T  --top-p P  --top-k K  --seed S  --mtp-depth N
   Batch and server sampling settings belong to individual requests.
   --mtp-depth, --mtp-min-depth, --decode-width, and prefill options may precede batching commands.
-  --prefill-chunk-tokens leaves the one-chunk image limit at 1280.
+  Images always prefill as one whole span (up to 1120 rows) regardless of --prefill-chunk-tokens.
   --qdq-mask PATH precedes generate/generate-batch/run-jobs/replay-rollout.
 
 KV storage: compact-global BF16

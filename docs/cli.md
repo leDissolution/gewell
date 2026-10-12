@@ -65,14 +65,14 @@ Cache budget/checkpoint options apply to serving and jobs.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--mtp-depth N` | `0` | Maximum assistant proposal depth, `0..1279`; zero disables MTP |
-| `--prefill-chunk-tokens N` | `1024` | Per-prompt text chunk cap, `1..4096`; images retain separate complete spans |
+| `--mtp-depth N` | `0` | Maximum assistant proposal depth, `0..4095`; zero disables MTP |
+| `--prefill-chunk-tokens N` | 26B `4096`, 31B `1024` | Per-prompt text chunk cap, `1..4096`; images retain separate complete spans |
 | `--nvfp4-activation-policy POLICY` | `always` | `always` or `prefill`; the latter keeps NVFP4 decode/MTP activations BF16 |
 | `--kv-local-format FORMAT` | `bf16` | Local KV storage: `bf16` or `fp8` |
 | `--kv-global-format FORMAT` | `bf16` | Compact global KV storage: `bf16` or `fp8` |
 | `--attention-local-compute FORMAT` | `bf16` | Local text attention (prefill, decode, MTP): `bf16` or `fp8` |
 | `--attention-global-compute FORMAT` | `bf16` | Global text attention (prefill, decode, MTP): `bf16` or `fp8` |
-| `--prefill-batch-tokens N` | `2048` | Combined text/image projection/MLP rows per forward, `1..4096`, at least the per-prompt chunk cap |
+| `--prefill-batch-tokens N` | 26B `4096`, 31B `2048` | Combined text/image projection/MLP rows per forward, 26B `1..8192`, 31B `1..4096`, at least the per-prompt chunk cap |
 | `--prefill-budget-tokens N` | `0` | Soft prefill token budget between decode opportunities; 0 runs decode after each packed forward/head |
 | `--mtp-min-depth N` | `0` | Minimum adaptive proposal depth, `0..mtp_depth`; request correctness limits can shorten it |
 | `--decode-width N` | `0` | Target pending + proposal rows, `0..4294967295`; 0 keeps fixed maximum depth |
@@ -85,7 +85,9 @@ Cache budget/checkpoint options apply to serving and jobs.
 
 Serving, jobs, and offline batches pack whole ready text chunks and image spans into each
 forward without waiting for arrivals. Positions and attention histories stay
-independent. With the defaults, `--prefill-chunk-tokens 1024 --prefill-batch-tokens 2048`,
+independent. Setting only one of the two caps adapts the other: an unset chunk
+cap is clamped to the batch cap, and an unset batch cap grows to the chunk cap.
+With the 31B defaults, `--prefill-chunk-tokens 1024 --prefill-batch-tokens 2048`,
 two prompts can each contribute 1024 rows to one dense forward while their attention
 stays in separate 1024-row chunks. Larger batch caps allocate more dense
 activation workspace; attention workspace follows the per-prompt cap and image
@@ -107,7 +109,7 @@ With positive decode width `W`, each decode pass chooses
 ready decode batch `B`. Minimum 0 permits ordinary decoding. The minimum can
 exceed the width target; output limits, checkpoints, and ordinary-only requests
 can shorten individual depths. Staging is still reserved for the maximum, so
-`capacity * (mtp_depth + 1) <= 1280` and the GPU KV budget must hold.
+`capacity * (mtp_depth + 1) <= 4096` and the GPU KV budget must hold.
 
 Positive logical budgets group existing microbatches; they do not enlarge GPU
 microbatches or reserve additional KV. Packed forwards and image spans remain

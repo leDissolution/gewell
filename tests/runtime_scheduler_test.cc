@@ -49,7 +49,18 @@ class TestBackend final : public ExecutionBackend {
   void end_step(std::string_view) override {}
   float elapsed(std::string_view) const override { return 1; }
   std::vector<bool> prefill_batch(const std::vector<BatchPrefillInput>& inputs,
-      const std::function<bool(std::size_t)>& continue_prefill) override {
+      const std::function<bool(std::size_t)>& continue_prefill,
+      const std::vector<BatchDecodeInput>& decode) override {
+    require(decode.empty() || supported.fused_decode, "fused decode is not supported");
+    auto completed = stage_prefill(inputs, continue_prefill);
+    if (!decode.empty()) {
+      operations.emplace_back('F', decode.size());
+      decode_rows(decode);
+    }
+    return completed;
+  }
+  std::vector<bool> stage_prefill(const std::vector<BatchPrefillInput>& inputs,
+      const std::function<bool(std::size_t)>& continue_prefill) {
     require(!image_live, "image features from preceding forward remained live");
     std::uint32_t total = 0;
     const bool has_images = std::any_of(inputs.begin(), inputs.end(),
@@ -108,8 +119,11 @@ class TestBackend final : public ExecutionBackend {
   }
   void decode_batch(const std::vector<BatchDecodeInput>& inputs) override {
     require(!image_live, "decode overlapped in-flight image features");
-    decode_sizes.push_back(inputs.size());
     operations.emplace_back('D', inputs.size());
+    decode_rows(inputs);
+  }
+  void decode_rows(const std::vector<BatchDecodeInput>& inputs) {
+    decode_sizes.push_back(inputs.size());
     decode_depths.emplace_back(inputs.size(), 0);
     for (std::size_t row = 0; row < inputs.size(); ++row) {
       const auto& in = inputs[row];
@@ -134,12 +148,18 @@ class TestBackend final : public ExecutionBackend {
       result.push_back(head_inputs.size() % 2 ? input.min_depth : input.max_depth);
     return result;
   }
-  BatchMtpOutcome run_batch_mtp(const std::vector<BatchMtpInput>& inputs) override {
+  BatchMtpOutcome run_batch_mtp(const std::vector<BatchMtpInput>& inputs,
+      const std::vector<BatchPrefillInput>& prefill,
+      const std::function<bool(std::size_t)>& continue_prefill) override {
     require(!image_live, "MTP overlapped in-flight image features");
     if (fail_mtp_execution) throw std::runtime_error("injected MTP execution failure");
-    decode_sizes.push_back(inputs.size());
-    operations.emplace_back('D', inputs.size());
     BatchMtpOutcome result;
+    if (!prefill.empty()) {
+      require(supported.fused_mtp, "fused MTP is not supported");
+      result.prefill_completed = stage_prefill(prefill, continue_prefill);
+    }
+    decode_sizes.push_back(inputs.size());
+    operations.emplace_back(prefill.empty() ? 'D' : 'V', inputs.size());
     proposals = inputs;
     decode_depths.emplace_back();
     for (const auto& input : inputs) {
@@ -305,6 +325,23 @@ void packed_prefill_separate_limits() {
               output.tokens["c"] == std::vector<std::uint32_t>{53} &&
               output.tokens["d"] == std::vector<std::uint32_t>{57},
           "independent chunk limits changed request histories or token accounting");
+}
+void packed_prefill_first_fit() {
+  Output output;
+  auto backend = std::make_unique<TestBackend>(); auto* device = backend.get();
+  device->chunk_cap = 6;
+  auto configured = limits(); configured.capacity = 4;
+  configured.prefill_batch_tokens = 6;
+  BatchScheduler scheduler(std::move(backend), configured, output.callbacks());
+  scheduler.submit(request("a", {2,3,4,5}, 1));
+  scheduler.submit(request("b", {6,7,8,9}, 1));
+  scheduler.submit(request("c", {10,11}, 1));
+  scheduler.submit(request("d", {12,13}, 1));
+  run(scheduler);
+  require(device->prefill_sizes == std::vector<std::size_t>{2,2},
+          "short chunks did not fill rows left by a chunk that leads the next forward");
+  require(scheduler.prefill_tokens == 12 && output.tokens.size() == 4,
+          "first-fit packing lost prompt rows or outputs");
 }
 void packed_prefill_cancellation_and_failure() {
   for (const bool failure : {false, true}) {
@@ -815,18 +852,20 @@ void logical_prefill_budgets() {
         scheduler.submit(std::move(next));
       }
       run(scheduler);
-      std::uint64_t work = 0, largest_burst = 0;
+      std::uint64_t work = 0, heads = 0, largest_burst = 0;
       std::uint32_t physical_rows = 0;
       for (const auto& [kind, size] : device->operations) {
         if (kind == 'D') {
           largest_burst = std::max(largest_burst, work);
           // The budget never splits a physical chunk. A final chunk may
-          // overshoot the target by at most chunk_cap - 1 text tokens.
-          const auto bound = budget ? std::uint64_t(budget) + device->chunk_cap - 1 : device->chunk_cap;
+          // overshoot the target by at most chunk_cap - 1 text tokens, and
+          // heads its forward completes run in the same turn.
+          const auto bound = (budget ? std::uint64_t(budget) + device->chunk_cap - 1 : device->chunk_cap) + heads;
           require(work <= bound, "logical budget failed to bound the prefill burst");
-          work = 0;
+          work = heads = 0;
         } else {
           work += size;
+          if (kind == 'H') ++heads;
           if (kind == 'P') {
             require(size <= device->chunk_cap, "logical budget enlarged a microbatch");
             physical_rows += size;
@@ -840,6 +879,44 @@ void logical_prefill_budgets() {
       require(output.tokens == reference, "logical budget changed request-local output/RNG");
       require(device->states.empty() && device->cache->stats().execution_count == 0,
               "logical budget leaked executions or terminal state");
+    }
+  }
+}
+
+void fused_decode_rides_prefill() {
+  for (const auto depth : {0U, 3U}) {
+    std::map<std::string, std::vector<std::uint32_t>> reference;
+    for (const bool fused : {false, true}) {
+      Output output;
+      auto backend = std::make_unique<TestBackend>(16384); auto* device = backend.get();
+      device->supported.fused_decode = device->supported.fused_mtp = fused;
+      auto configured = limits(depth);
+      configured.kv_bytes = 16384 + 512;
+      BatchScheduler scheduler(std::move(backend), configured, output.callbacks());
+      scheduler.submit(request("hot", {1,2}, 40));
+      for (int turn = 0; device->decode_sizes.empty() && turn < 20; ++turn) scheduler.step();
+      device->operations.clear();
+      for (const auto* id : {"a", "b"}) {
+        auto next = request(id, {2});
+        next.prompt = std::make_shared<const std::vector<std::uint32_t>>(24, id[0] == 'a' ? 2 : 3);
+        scheduler.submit(std::move(next));
+      }
+      run(scheduler);
+      std::size_t standalone_during_prefill = 0, riders = 0;
+      for (std::size_t i = 0; i < device->operations.size(); ++i) {
+        riders += device->operations[i].first == (depth ? 'V' : 'F');
+        standalone_during_prefill += i + 1 < device->operations.size() &&
+            device->operations[i].first == 'P' && device->operations[i + 1].first == 'D';
+      }
+      // Ordinary rows ride the prefill forward; speculative rounds carry the
+      // prefill in their verifier forward.
+      require(fused ? riders && !standalone_during_prefill && scheduler.fused_decode_batches == riders
+                    : !riders && !scheduler.fused_decode_batches,
+              "decode and prefill did not share a forward");
+      if (reference.empty()) reference = output.tokens;
+      require(output.tokens == reference, "fused decode changed request-local output/RNG");
+      require(device->states.empty() && device->cache->stats().execution_count == 0,
+              "fused decode leaked executions or terminal state");
     }
   }
 }
@@ -1340,11 +1417,11 @@ void multi_image_partial_cleanup() {
 int main() {
   try {
     using namespace gewell::runtime;
-    packed_image_prefill(); packed_prefill(); packed_prefill_separate_limits(); packed_prefill_cancellation_and_failure();
+    packed_image_prefill(); packed_prefill(); packed_prefill_separate_limits(); packed_prefill_first_fit(); packed_prefill_cancellation_and_failure();
     shared_prefix_and_seed(); cancellation_and_backpressure(); mtp_commit_and_stop_fallback(); failure_cleanup();
     live_decode_accounting(); adaptive_decode_depth(); learned_decode_depth();
     mtp_failure_isolation(); windowed_mtp_statistics();
-    logical_prefill_budgets(); logical_budget_under_kv_pressure(); cancellation_and_backpressure(16);
+    logical_prefill_budgets(); fused_decode_rides_prefill(); logical_budget_under_kv_pressure(); cancellation_and_backpressure(16);
     logical_budget_failed_prefill();
     shared_prefix_and_seed(16); images_share_and_mix_with_text(16);
     images_share_and_mix_with_text(); image_mtp_and_admission_validation(); image_cancellation_and_failure();

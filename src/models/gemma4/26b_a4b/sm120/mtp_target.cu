@@ -9,9 +9,9 @@ using B=__nv_bfloat16;
 class Target final : public mtp_cycle::BatchTarget {
  public:
   Target(BatchedExecutor& executor,const std::array<const B*,48>& assistant,
-         unsigned capacity,cudaStream_t stream)
+         unsigned capacity,cudaStream_t stream,MtpRider* rider)
       : executor_(executor),assistant_{executor.target_embedding(),assistant,executor.shared_global_key_norm()},
-        capacity_(checked_capacity(capacity)),stream_(stream),
+        capacity_(checked_capacity(capacity)),stream_(stream),rider_(rider),
         hidden_(std::size_t(capacity_)*kHiddenSize*sizeof(B)),
         logits_(std::size_t(capacity_)*kVocabSize*sizeof(B)) {}
   mtp_assistant::Model model() const override { return mtp_assistant::Model::gemma4_26b_a4b; }
@@ -24,7 +24,10 @@ class Target final : public mtp_cycle::BatchTarget {
   void run_batch(const std::uint32_t* tokens,const std::vector<mtp_cycle::TargetInput>& inputs,
                  cudaStream_t stream) override {
     if (stream!=stream_) throw std::invalid_argument("26B MTP target stream differs from resident executor");
-    std::vector<Segment> segments;unsigned rows=0;
+    std::vector<Segment> segments;unsigned rows=0,prefix=0;
+    if (rider_ && !rider_->segments.empty()) {
+      segments=std::move(rider_->segments);rider_->segments.clear();prefix=rider_->rows;
+    }
     for (const auto& i:inputs) {
       if (i.caches.size()!=kLayerCount || i.rows>capacity_-rows)
         throw std::invalid_argument("26B MTP target cache/row geometry");
@@ -35,7 +38,14 @@ class Target final : public mtp_cycle::BatchTarget {
       segments.push_back(std::move(segment));rows+=i.rows;
     }
     prepare(rows);
+    if (prefix) {
+      cuda_detail::check_cuda(cudaMemcpyAsync(rider_->tokens+prefix,tokens,rows*sizeof(std::uint32_t),
+          cudaMemcpyDeviceToDevice,stream),"append26B verifier tokens to riders");
+      tokens=rider_->tokens;
+    }
     const auto* hidden=executor_.forward(tokens,segments,nvfp4::Phase::decode);
+    if (prefix) rider_->hidden=hidden;
+    hidden+=std::size_t(prefix)*kHiddenSize;
     executor_.head(hidden,rows,static_cast<B*>(logits_.data()));
     // Preserve the cycle's latest target rows independently of ordinary work
     // that subsequently reuses the resident executor's per-layer scratch.
@@ -58,18 +68,19 @@ class Target final : public mtp_cycle::BatchTarget {
   const B* hidden() const override { return static_cast<const B*>(hidden_.data()); }
  private:
   static unsigned checked_capacity(unsigned capacity) {
-    if (!capacity || capacity>1280) throw std::invalid_argument("26B MTP capacity must be1..1280");
+    if (!capacity) throw std::invalid_argument("26B MTP capacity must be positive");
     return capacity;
   }
   BatchedExecutor& executor_;
   mtp_assistant::Weights assistant_;
   unsigned capacity_;
   cudaStream_t stream_;
+  MtpRider* rider_;
   cuda_detail::DeviceAllocation hidden_,logits_;
 };
 }  // namespace
 std::unique_ptr<mtp_cycle::BatchTarget> make_mtp_target(BatchedExecutor& executor,
-    const std::array<const B*,48>& assistant,unsigned capacity_rows,cudaStream_t stream) {
-  return std::make_unique<Target>(executor,assistant,capacity_rows,stream);
+    const std::array<const B*,48>& assistant,unsigned capacity_rows,cudaStream_t stream,MtpRider* rider) {
+  return std::make_unique<Target>(executor,assistant,capacity_rows,stream,rider);
 }
 }  // namespace gewell::gemma4_26b_a4b::sm120

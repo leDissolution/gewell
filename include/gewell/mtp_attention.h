@@ -60,7 +60,8 @@ void run_fp8_batch(unsigned query_heads, const std::vector<BatchInput>& inputs,
 // once to BF16. Changing batch geometry can change reduction order.
 // Single-request calls retain the serial split count.
 // Large batches use bounded groups; no allocation, upload or synchronization.
-void run_batch(const std::vector<BatchInput>& inputs,
+// Query heads are 16 (26B) or 32 (31B), with KV heads /2 local and /8 global.
+void run_batch(unsigned query_heads, const std::vector<BatchInput>& inputs,
                const mtp_target::BFloat16* global_k_norm,
                gemma4_31b::AttentionKind kind, void* scratch,
                std::size_t scratch_size, cudaStream_t stream);

@@ -14,10 +14,8 @@ constexpr auto kLocalCacheCapacity = model::kLocalWindowSize;
 constexpr std::size_t kLocalCacheBytesPerKind = std::size_t(model::kLocalLayerCount) * model::kLocalKvHeadCount * kLocalCacheCapacity * model::kLocalHeadSize * sizeof(BFloat16);
 
 constexpr std::uint32_t kRuntimeChunkTokens = kDefaultPrefillChunkTokens;
-constexpr std::uint32_t kMultimodalChunkTokens = 1280;
-constexpr std::uint32_t kMaxBatchRows = 1280;
+constexpr std::uint32_t kMaxBatchRows = prefill::kMaxChunkTokenCount;
 static_assert(kMaxPrefillChunkTokens == prefill::kMaxChunkTokenCount);
-static_assert(kMultimodalChunkTokens == 1'280);
 constexpr std::size_t kGenerationLogitRowBytes =
     static_cast<std::size_t>(model::kVocabSize) * sizeof(BFloat16);
 inline const auto& kGenerationStopTokenIds = gemma4::text_contract_31b().stop_tokens;
@@ -54,8 +52,8 @@ inline std::uint32_t checked_prefill_chunk_tokens(std::uint32_t tokens) {
 }
 
 inline std::uint32_t checked_prefill_batch_tokens(std::uint32_t tokens, std::uint32_t chunk_tokens) {
-  if (!tokens || tokens > kMaxPrefillBatchTokens)
-    fail("prefill batch", "token cap must be in 1..4096");
+  if (!tokens || tokens > kMaxRequestedPrefillBatchTokens)
+    fail("prefill batch", "token cap must be in 1..8192");
   if (tokens < chunk_tokens)
     fail("prefill batch", "batch token cap must be at least the per-prompt chunk cap");
   return tokens;

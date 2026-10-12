@@ -30,7 +30,8 @@ class AttentionWorkspace {
            __nv_bfloat16* output, cudaStream_t stream = nullptr,
            bool image = false);
   // Independent inputs; cached history remains read-only. Single-row BF16
-  // queries use the shared 31B fused decode arithmetic and common launches.
+  // queries use the shared 31B fused decode arithmetic; other short non-image
+  // inputs share the 31B multi-row kernels. Both coalesce requests per launch.
   void run_batch(cublasHandle_t handle, const std::vector<AttentionInput>& inputs,
                  const __nv_bfloat16* key_norm, bool global, cudaStream_t stream);
   [[nodiscard]] std::size_t bytes() const {
@@ -40,6 +41,6 @@ class AttentionWorkspace {
   const unsigned max_rows_;
   const attention::Compute local_, global_;
   std::unique_ptr<cuda_detail::DeviceAllocation> storage_, fp8_, packed_;
-  std::vector<mtp_attention::BatchInput> decode_inputs_;
+  std::vector<mtp_attention::BatchInput> decode_inputs_, fused_inputs_;
 };
 }  // namespace gewell::gemma4_26b_a4b::sm120

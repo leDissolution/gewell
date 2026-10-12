@@ -657,7 +657,7 @@ struct Fixture {
         }
         const auto invoke = [&](const auto& batch, cudaStream_t s) {
           if (frozen) a::run_frozen_global_batch(batch, norm_values, arena.get<void>(), scratch.bytes, s);
-          else a::run_batch(batch, norm_values, kind, arena.get<void>(), scratch.bytes, s);
+          else a::run_batch(32, batch, norm_values, kind, arena.get<void>(), scratch.bytes, s);
         };
         for (unsigned i = 0; i < Count; ++i)
           for (unsigned h = 0; h < 32; ++h)
@@ -1134,7 +1134,7 @@ void benchmark_decode_compute(unsigned base, unsigned rows, bool global) {
     const auto run = [&] {
       if (fp8) a::run_fp8_batch(32, inputs, norm.get(), kind, scratch.get<void>(), scratch.bytes, stream, frozen);
       else if (frozen) a::run_frozen_global_batch(inputs, norm.get(), scratch.get<void>(), scratch.bytes, stream);
-      else a::run_batch(inputs, norm.get(), kind, scratch.get<void>(), scratch.bytes, stream);
+      else a::run_batch(32, inputs, norm.get(), kind, scratch.get<void>(), scratch.bytes, stream);
     };
     run(); check(cudaStreamSynchronize(stream));
     cudaGraph_t graph; cudaGraphExec_t executable;

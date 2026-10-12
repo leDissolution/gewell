@@ -103,9 +103,11 @@ class ProjectionPlans {
   void run(std::uint32_t rows, std::uint32_t input_width,
            std::uint32_t output_width, const __nv_bfloat16* input,
            Weight weight, __nv_bfloat16* output, cudaStream_t stream,
-           InputTransform transform = InputTransform::identity) {
+           InputTransform transform = InputTransform::identity,
+           std::uint32_t output_capacity_rows = 0) {
     plans_.at(std::make_tuple(rows, input_width, output_width))->run(
-        input, weight, output, scratch_, scratch_bytes_, stream, transform);
+        input, weight, output, scratch_, scratch_bytes_, stream, transform,
+        output_capacity_rows);
   }
 
  private:

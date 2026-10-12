@@ -62,9 +62,10 @@ std::vector<B> download(const B* p,std::size_t n) {
 
 int main(int argc,char** argv) {
   try {
-    const bool benchmark=argc==3 && std::string(argv[1])=="--bench-position";
-    if (argc!=1 && !benchmark) throw std::runtime_error("usage: gemma4_26b_attention_batch [--bench-position N]");
+    const bool benchmark=(argc==3 || argc==4) && std::string(argv[1])=="--bench-position";
+    if (argc!=1 && !benchmark) throw std::runtime_error("usage: gemma4_26b_attention_batch [--bench-position N [ROWS]]");
     const unsigned bench_position=benchmark?std::stoul(argv[2]):0;
+    const unsigned bench_rows=argc==4?std::stoul(argv[3]):1;
     cudaStream_t stream{};check_cuda(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking),"stream");
     cublasHandle_t handle{};
     if (cublasCreate(&handle)!=CUBLAS_STATUS_SUCCESS ||
@@ -83,7 +84,7 @@ int main(int argc,char** argv) {
         std::vector<s::AttentionInput> inputs;
         for (unsigned i=0;i<count;++i) {
           requests.push_back(std::make_unique<Request>(global,format,benchmark?bench_position:positions[(i+3)%8],
-              mixed && i%3==1?3:1,1009*(i+1),stream,!benchmark));
+              benchmark?bench_rows:mixed && i%3==1?3:1,1009*(i+1),stream,!benchmark));
           inputs.push_back(requests.back()->input);
         }
         const auto serial=[&] {
@@ -121,12 +122,19 @@ int main(int argc,char** argv) {
         float serial_ms=0,batched_ms=0;
         if (!mixed && (benchmark || count==1 || count==32)) {
           cudaEvent_t start{},end{};check_cuda(cudaEventCreate(&start),"event");check_cuda(cudaEventCreate(&end),"event");
+          // Decode reads KV once per layer, so time each call with a cold L2.
+          DeviceAllocation flush(256u<<20);
           const auto measure=[&](const auto& run) {
             for (unsigned i=0;i<3;++i) run();
-            check_cuda(cudaEventRecord(start,stream),"start");
-            for (unsigned i=0;i<10;++i) run();
-            check_cuda(cudaEventRecord(end,stream),"end");check_cuda(cudaEventSynchronize(end),"wait");
-            float elapsed;check_cuda(cudaEventElapsedTime(&elapsed,start,end),"elapsed");return elapsed/10;
+            float total=0;
+            for (unsigned i=0;i<10;++i) {
+              check_cuda(cudaMemsetAsync(flush.data(),i,flush.size(),stream),"flush L2");
+              check_cuda(cudaEventRecord(start,stream),"start");
+              run();
+              check_cuda(cudaEventRecord(end,stream),"end");check_cuda(cudaEventSynchronize(end),"wait");
+              float elapsed;check_cuda(cudaEventElapsedTime(&elapsed,start,end),"elapsed");total+=elapsed;
+            }
+            return total/10;
           };
           serial_ms=measure(serial);batched_ms=measure(batched);
           check_cuda(cudaEventDestroy(start),"event destroy");check_cuda(cudaEventDestroy(end),"event destroy");

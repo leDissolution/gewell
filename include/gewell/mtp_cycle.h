@@ -163,6 +163,8 @@ struct BatchCommitInput {
   std::uint32_t request{};
   const BatchCaches* caches{};
   std::uint32_t count{};
+  // Optional 16-byte aligned destination for the last committed hidden row.
+  mtp_target::BFloat16* terminal_hidden{};
 };
 
 // A shared assistant workspace drafts each independent frozen prefix, then one

@@ -21,6 +21,7 @@ namespace a = gewell::mtp_attention;
 namespace b = gewell::bf16_primitives;
 namespace p = gewell::prefill_primitives;
 namespace m = gewell::gemma4_31b;
+namespace mtp_target = gewell::mtp_target;
 using BF16 = gewell::mtp_target::BFloat16;
 using Kind = m::AttentionKind;
 
@@ -332,12 +333,13 @@ void misaligned_local_copies() {
 
 void bounds_and_long_context() {
   invalid([] { a::scratch_bytes(0); }, "zero scratch rows");
-  invalid([] { a::scratch_bytes(1281); }, "excess scratch rows");
+  invalid([] { a::scratch_bytes(mtp_target::kMaxVerifierRows + 1); }, "excess scratch rows");
   invalid([] { a::scratch_bytes(1, 0); }, "zero context");
   invalid([] { a::scratch_bytes(1, 262145); }, "excess context");
-  require(a::scratch_bytes(1280, 262144) <= 129ULL * 1024 * 1024,
+  require(a::scratch_bytes(mtp_target::kMaxVerifierRows, 262144) <= 129ULL * 1024 * 1024,
           "maximum scratch exceeds 129 MiB bound");
-  require(a::scratch_bytes(1280, 262144) == a::scratch_bytes(a::kQueryTileRows, 262144),
+  require(a::scratch_bytes(mtp_target::kMaxVerifierRows, 262144) ==
+              a::scratch_bytes(a::kQueryTileRows, 262144),
           "scratch grows beyond one query tile");
   Fixture f(255, 3, true, true);
   invalid([&] { a::run(f.dq.get(), f.dk.get(), f.dv.get(), f.cache, f.dn.get(),
@@ -381,8 +383,8 @@ void bounds_and_long_context() {
       output.get(), scratch.get<void>(), scratch.bytes(), nullptr); }, "frozen context overflow");
   invalid([&] { a::run_frozen_global(query.get(), cache, norm.get(), 262144,
       output.get(), scratch.get<void>(), scratch.bytes() - 1, nullptr); }, "undersized frozen scratch");
-  std::cout << "max_context=262144 max_rows=1280 scratch_bytes="
-            << a::scratch_bytes(1280, 262144) << " bounded=1 validation=passed\n";
+  std::cout << "max_context=262144 max_rows=" << mtp_target::kMaxVerifierRows << " scratch_bytes="
+            << a::scratch_bytes(mtp_target::kMaxVerifierRows, 262144) << " bounded=1 validation=passed\n";
 }
 
 void mixed_batch_launches() {
@@ -406,7 +408,7 @@ void mixed_batch_launches() {
     cudaGraph_t graph;
     cudaGraphExec_t executable;
     check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-    a::run_batch(inputs, global ? single.dn.get() : nullptr, single.kind(),
+    a::run_batch(32, inputs, global ? single.dn.get() : nullptr, single.kind(),
                  scratch.get<void>(), scratch.bytes(), stream);
     check(cudaStreamEndCapture(stream, &graph));
     std::size_t nodes = 0;
@@ -463,7 +465,7 @@ void batched_equivalence() {
     cudaGraph_t graph;
     cudaGraphExec_t executable;
     check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-    a::run_batch(inputs, norm, kind, scratch.get<void>(), bytes, stream);
+    a::run_batch(32, inputs, norm, kind, scratch.get<void>(), bytes, stream);
     check(cudaStreamEndCapture(stream, &graph));
     check(cudaGraphInstantiate(&executable, graph, 0));
     check(cudaGraphLaunch(executable, stream));
@@ -519,10 +521,10 @@ void batched_equivalence() {
                        guard.size(), cudaMemcpyDeviceToHost));
     require(std::all_of(guard.begin(), guard.end(), [](auto v) { return v == 0xCD; }),
              "batched attention exceeded scratch");
-    invalid([&] { a::run_batch({}, norm, kind, scratch.get<void>(), bytes, stream); }, "empty batch");
+    invalid([&] { a::run_batch(32, {}, norm, kind, scratch.get<void>(), bytes, stream); }, "empty batch");
     auto bad = inputs;
     bad.back().rows = 0;
-    invalid([&] { a::run_batch(bad, norm, kind, scratch.get<void>(), bytes, stream); }, "invalid batch tail");
+    invalid([&] { a::run_batch(32, bad, norm, kind, scratch.get<void>(), bytes, stream); }, "invalid batch tail");
     cudaGraphExecDestroy(executable); cudaGraphDestroy(graph); cudaStreamDestroy(stream);
     std::cout << "batched attention global=" << global
               << " requests=37 ragged max_context=262143 serial_relative_rms=" << serial_error.relative_rms()
@@ -552,7 +554,7 @@ void split_budget_launches() {
         cudaStream_t stream; check(cudaStreamCreate(&stream));
         cudaGraph_t graph; cudaGraphExec_t executable;
         check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-        a::run_batch(inputs, global ? f.dn.get() : nullptr, f.kind(),
+        a::run_batch(32, inputs, global ? f.dn.get() : nullptr, f.kind(),
                      scratch.get<void>(), bytes, stream);
         check(cudaStreamEndCapture(stream, &graph));
         std::size_t size = 0; check(cudaGraphGetNodes(graph, nullptr, &size));
@@ -723,6 +725,8 @@ int main(int argc, char** argv) {
     mixed_batch_launches();
     split_budget_launches();
     geometry(1023, 1280, false, false);
+    geometry(1023, mtp_target::kMaxVerifierRows, false, false);
+    geometry(3237, mtp_target::kMaxVerifierRows, true, true);
     // Cross the split cap with varying keys/values, including a partial extra
     // tile. Constant-value long-context checks alone cannot verify rescaling
     // when later tiles have different maxima and softmax denominators.

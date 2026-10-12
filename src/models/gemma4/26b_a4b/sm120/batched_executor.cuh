@@ -41,8 +41,8 @@ class BatchedExecutor {
   // Device token IDs have already been range-checked by the runtime. Segments
   // concatenate in input order. Returned final-normalized hidden rows remain
   // valid until the next forward; the caller saves requested terminal rows.
-  // Staged verification uses decode activation policy, <=1280 total rows,
-  // and exactly the same complete MoE blocks as ordinary execution.
+  // Staged verification uses decode activation policy and exactly the same
+  // complete MoE blocks as ordinary execution.
   const __nv_bfloat16* forward(const std::uint32_t* tokens,
       const std::vector<Segment>& segments, nvfp4::Phase phase,
       const Capture& capture = {});

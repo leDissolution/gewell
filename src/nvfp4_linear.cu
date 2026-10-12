@@ -1,6 +1,7 @@
 #include "gewell/nvfp4_linear.h"
 #include "bf16_activation.cuh"
 #include "nvfp4_prefill.cuh"
+#include "nvfp4_small.cuh"
 
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
@@ -141,6 +142,7 @@ struct Plan::Impl {
   std::size_t scale_offset{}, output_offset{}, workspace_offset{};
   std::size_t workspace_bytes{}, total_bytes{};
   std::unique_ptr<detail::PrefillGemm> prefill;
+  bool small{};
 
   ~Impl() {
     if (output_layout) cublasLtMatrixLayoutDestroy(output_layout);
@@ -165,7 +167,7 @@ Plan::Plan(cublasLtHandle_t handle, std::uint32_t rows,
   auto& p = *impl_;
   p.handle = handle;
   p.rows = rows;
-  p.padded_rows = (rows + 31) / 32 * 32;
+  p.padded_rows = padded_rows(rows, output_width);
   p.input_width = input_width;
   p.output_width = output_width;
   check_cublas(cublasLtMatmulDescCreate(&p.operation, CUBLAS_COMPUTE_32F,
@@ -238,6 +240,9 @@ Plan::Plan(cublasLtHandle_t handle, std::uint32_t rows,
     p.workspace_bytes = p.prefill->workspace_bytes();
     if (p.workspace_bytes > kMaxWorkspaceBytes)
       throw std::runtime_error("NVFP4 prefill GEMM exceeds the workspace bound");
+  } else if (detail::small_selected(rows, input_width, output_width)) {
+    check_cuda(detail::configure_small_gemm(), "configure small-row GEMM");
+    p.small = true;
   } else {
     p.algorithm = result.algo;
     p.workspace_bytes = result.workspaceSize;
@@ -246,7 +251,7 @@ Plan::Plan(cublasLtHandle_t handle, std::uint32_t rows,
   p.output_offset =
       align256(p.scale_offset + scale_storage_bytes(rows, input_width));
   const std::size_t padded_output_bytes =
-      p.rows == p.padded_rows
+      p.rows == p.padded_rows || p.small
           ? 0 : std::size_t(p.padded_rows) * output_width * sizeof(__nv_bfloat16);
   p.workspace_offset = align256(p.output_offset + padded_output_bytes);
   p.total_bytes = p.workspace_offset + p.workspace_bytes;
@@ -269,10 +274,11 @@ Plan::Plan(Plan&&) noexcept = default;
 Plan& Plan::operator=(Plan&&) noexcept = default;
 
 std::size_t Plan::scratch_bytes() const { return impl_->total_bytes; }
+std::uint32_t Plan::output_rows() const { return impl_->padded_rows; }
 
 void Plan::run(const __nv_bfloat16* input, Weight weight, __nv_bfloat16* output,
                 void* scratch, std::size_t scratch_capacity, cudaStream_t stream,
-                InputTransform transform) {
+                InputTransform transform, std::uint32_t output_capacity_rows) {
   auto& p = *impl_;
   const float alpha = weight.input_scale * weight.weight_scale;
   if (!input || !weight.data || !weight.scales || !output || !scratch ||
@@ -289,7 +295,7 @@ void Plan::run(const __nv_bfloat16* input, Weight weight, __nv_bfloat16* output,
   auto* packed = static_cast<std::uint8_t*>(scratch);
   auto* scales = packed + p.scale_offset;
   auto* destination =
-      p.rows == p.padded_rows
+      p.rows == p.padded_rows || output_capacity_rows >= p.padded_rows || p.small
           ? output : reinterpret_cast<__nv_bfloat16*>(packed + p.output_offset);
   const std::size_t scale_blocks = scale_storage_bytes(p.rows, p.input_width);
   const auto grid = (scale_blocks * 8 + 255) / 256;
@@ -303,6 +309,10 @@ void Plan::run(const __nv_bfloat16* input, Weight weight, __nv_bfloat16* output,
   if (p.prefill) {
     p.prefill->run(packed, weight.data, scales, weight.scales, alpha,
                   destination, packed + p.workspace_offset, stream);
+  } else if (p.small) {
+    detail::run_small_gemm(packed, scales, weight.data, weight.scales, alpha, p.rows,
+                           p.input_width, p.output_width, destination, stream);
+    check_cuda(cudaGetLastError(), "small-row FP4 matmul");
   } else {
     check_cublas(cublasLtMatmulDescSetAttribute(
                    p.operation, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,

@@ -6,6 +6,7 @@
 #include "gewell/runtime/cache.h"
 #include "gewell/runtime/scheduler.h"
 #include "gewell/mtp_head.h"
+#include "gewell/mtp_target.h"
 
 #include <chrono>
 #include <fstream>
@@ -112,7 +113,7 @@ void cohort(const sm::WeightArena& weights, const Json& settings, const Json& sp
     context = std::max(context, r.position+(warmup+cycles+1)*(horizon+1));
     requests.push_back(std::move(r));
   }
-  require(batch && batch <= 64 && horizon && batch*(horizon+1) <= 1280 &&
+  require(batch && batch <= 64 && horizon && batch*(horizon+1) <= gewell::mtp_target::kMaxVerifierRows &&
           context <= 262144 && width >= batch && cycles, "invalid oracle dimensions");
   rt::BatchLimits limits;
   limits.capacity = batch; limits.mtp_depth = horizon;
@@ -141,7 +142,7 @@ void cohort(const sm::WeightArena& weights, const Json& settings, const Json& sp
     for (unsigned start=0; start<r.prompt.size(); start+=1024) {
       const unsigned rows = std::min<std::size_t>(1024, r.prompt.size()-start);
       backend->prefill_batch({{r.execution, r.prompt.data()+start, start, rows, r.hidden, {}}},
-                            [](std::size_t) { return true; });
+                            [](std::size_t) { return true; }, {});
       backend->synchronize("oracle prefill");
     }
     backend->prefix_head_step(r.execution, r.hidden);
@@ -167,7 +168,7 @@ void cohort(const sm::WeightArena& weights, const Json& settings, const Json& sp
         u = std::min(std::uniform_real_distribution<float>(0,1)(r.rng), std::nextafter(1.0F,0.0F));
       full.push_back(std::move(input));
     }
-    const auto truth = backend->run_batch_mtp(full);
+    const auto truth = backend->run_batch_mtp(full, {}, {});
     const auto lengths = accepted(truth);
     struct Policy { std::string name; std::vector<unsigned> depths; bool oracle; };
     std::vector<Policy> policies;
@@ -191,7 +192,7 @@ void cohort(const sm::WeightArena& weights, const Json& settings, const Json& sp
       backend->synchronize("complete untimed oracle forks");
       auto depths = policy.depths;
       auto inputs = with_depths(trial_full, depths);
-      auto discovered = backend->run_batch_mtp(inputs);
+      auto discovered = backend->run_batch_mtp(inputs, {}, {});
       unsigned passes = 1;
       // Shapes can change numerical results and hence sampled proposals. Find
       // a self-consistent accepted prefix on this exact unchanged state. Each
@@ -201,11 +202,11 @@ void cohort(const sm::WeightArena& weights, const Json& settings, const Json& sp
         require(std::accumulate(smaller.begin(), smaller.end(), 0U) <
                 std::accumulate(depths.begin(), depths.end(), 0U), "oracle refinement did not shrink");
         depths = smaller; inputs = with_depths(trial_full, depths);
-        discovered = backend->run_batch_mtp(inputs); ++passes;
+        discovered = backend->run_batch_mtp(inputs, {}, {}); ++passes;
       }
       const auto start = Clock::now();
       backend->begin_step("begin oracle timed cycle");
-      const auto measured = backend->run_batch_mtp(inputs);
+      const auto measured = backend->run_batch_mtp(inputs, {}, {});
       std::vector<rt::BatchMtpCommit> commits;
       for (unsigned i=0; i<batch; ++i)
         commits.push_back({i, forks[i], requests[i].position,
@@ -236,7 +237,7 @@ void cohort(const sm::WeightArena& weights, const Json& settings, const Json& sp
     }
     // Rerun the source to restore its staging after counterfactual candidates.
     // Exact output equality also checks that none of their commits changed it.
-    const auto advance = backend->run_batch_mtp(full);
+    const auto advance = backend->run_batch_mtp(full, {}, {});
     check_equal(truth, advance);
     std::vector<rt::BatchMtpCommit> commits;
     Json source_tokens = Json::array(), positions = Json::array();
