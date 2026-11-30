@@ -15,14 +15,42 @@ __device__ __forceinline__ T* row(T* base, std::size_t index,
   return base + index * kv_cache::row_words(elements, format, scales);
 }
 
+__device__ __forceinline__ __half e4m3_to_half(unsigned char b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  return static_cast<__half>(__nv_cvt_fp8_to_halfraw(b, __NV_E4M3));
+#else
+  // SM86 lacks native cvt.rn.f16x2.e4m3x2; map E4M3 bits into FP16 (bias 15 vs 7)
+  // and multiply by 2^8 = 256.0, handling normals, subnormals, +-0, and NaN (0x7F/0xFF).
+  const unsigned u = b;
+  const unsigned abs_u = u & 0x7FU;
+  const unsigned short h_bits = static_cast<unsigned short>(
+      ((u & 0x80U) << 8) | (abs_u << 7) | (((abs_u + 1U) & 0x80U) << 7));
+  return __hmul(__ushort_as_half(h_bits), __float2half_rn(256.0F));
+#endif
+}
+
+__device__ __forceinline__ __half2 e4m3x2_to_half2(unsigned word, bool high) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  const auto half = __nv_cvt_fp8x2_to_halfraw2(
+      static_cast<__nv_fp8x2_storage_t>(high ? (word >> 16) : word), __NV_E4M3);
+  return static_cast<__half2>(half);
+#else
+  const unsigned u = __byte_perm(word, 0U, high ? 0x4342U : 0x4140U);
+  const unsigned abs_u = u & 0x007F007FU;
+  const unsigned h_bits = ((u & 0x00800080U) << 8) | (abs_u << 7) |
+                          (((abs_u + 0x00010001U) & 0x00800080U) << 7);
+  const __half2 raw = *reinterpret_cast<const __half2*>(&h_bits);
+  return __hmul2(raw, __float2half2_rn(256.0F));
+#endif
+}
+
 __device__ __forceinline__ BF16 load(const BF16* record, unsigned d,
     unsigned elements, Format format, unsigned split = 0) {
   if (format == Format::bf16) return record[d];
   const auto* bytes = reinterpret_cast<const unsigned char*>(record);
   const auto* scales = reinterpret_cast<const float*>(bytes + elements);
   const float scale = scales[split && d >= split ? 1 : 0];
-  const auto half = __nv_cvt_fp8_to_halfraw(bytes[d], __NV_E4M3);
-  return __float2bfloat16_rn(__half2float(static_cast<__half>(half)) * scale);
+  return __float2bfloat16_rn(__half2float(e4m3_to_half(bytes[d])) * scale);
 }
 
 __device__ __forceinline__ uint4 unpack_eight(uint2 packed, float scale) {
@@ -31,9 +59,7 @@ __device__ __forceinline__ uint4 unpack_eight(uint2 packed, float scale) {
 #pragma unroll
   for (unsigned i = 0; i < 4; ++i) {
     const unsigned word = i < 2 ? packed.x : packed.y;
-    const auto half = __nv_cvt_fp8x2_to_halfraw2(
-        static_cast<__nv_fp8x2_storage_t>(word >> ((i % 2) * 16)), __NV_E4M3);
-    const auto values = __half22float2(static_cast<__half2>(half));
+    const auto values = __half22float2(e4m3x2_to_half2(word, (i & 1U) != 0));
     // Keep the scalar reader's FP32 scaling and final BF16 rounding.
     pairs[i] = __float22bfloat162_rn(
         make_float2(values.x * scale, values.y * scale));

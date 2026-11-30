@@ -30,8 +30,12 @@ std::uint32_t splits_for(std::uint32_t visible) {
 unsigned default_splits(unsigned base, unsigned rows, bool global, bool frozen = false) {
   auto splits = splits_for(global ? base + (frozen ? 0 : rows)
                                  : std::min(1024U, base + rows));
-  if (global && base + rows < 16384)
-    splits = std::min(splits, 128U / std::min(rows, kQueryTileRows));
+  if (global) {
+    if (base + rows < 16384)
+      splits = std::min(splits, 128U / std::min(rows, kQueryTileRows));
+    else
+      splits = std::min(splits, rows >= 2 ? 64U : 128U);
+  }
   return splits;
 }
 
@@ -160,7 +164,7 @@ __device__ __forceinline__ void init_compact_barrier(std::uint64_t* barrier) {
 }
 
 // Every caller has passed a block barrier since its last read of destination.
-template <bool Paged>
+template <bool Paged, unsigned Threads = kThreads>
 __device__ __forceinline__ bool stage_compact_tile(
     BF16* destination, std::uint64_t* barrier, const Cache& cache,
     unsigned head, unsigned begin, unsigned base) {
@@ -181,6 +185,21 @@ __device__ __forceinline__ bool stage_compact_tile(
             "r"(mbarrier)
         : "memory");
   }
+  return true;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  (void)barrier;
+  if (cache.format != kv_cache::Format::fp8 || begin + kKeysPerTile > base)
+    return false;
+  const auto* source = compact_record<Paged>(cache, head, begin);
+  if (reinterpret_cast<std::uintptr_t>(source) & 15U) return false;
+  const unsigned dst_base = static_cast<unsigned>(__cvta_generic_to_shared(destination));
+  const auto* src_bytes = reinterpret_cast<const unsigned char*>(source);
+#pragma unroll
+  for (unsigned off = threadIdx.x * 16; off < kCompactTileBytes; off += Threads * 16) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+        : : "r"(dst_base + off), "l"(src_bytes + off) : "memory");
+  }
+  asm volatile("cp.async.commit_group;\n" : : : "memory");
   return true;
 #else
   (void)destination;
@@ -206,6 +225,11 @@ __device__ __forceinline__ void wait_compact_tile(std::uint64_t* barrier, unsign
         : "=r"(done) : "r"(mbarrier), "r"(phase) : "memory");
   } while (!done);
   phase ^= 1;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  (void)barrier;
+  (void)phase;
+  asm volatile("cp.async.wait_group 0;\n" : : : "memory");
+  __syncthreads();
 #else
   (void)barrier;
   (void)phase;
@@ -568,12 +592,22 @@ __global__ __launch_bounds__(kThreads, 2) void partial_attention(
       blockIdx.x, blockIdx.y, blockIdx.z);
 }
 
-// Keep the original V alongside reconstructed K, and share both across four
-// causal rows and all eight GQA heads. Query fragments and the output stay in
-// MMA registers. Once QK is complete, the K tile becomes the probability
-// workspace. No expanded K is written to global memory.
-constexpr unsigned kGlobalSharedBytes =
-    2 * kKeysPerTile * 520 * sizeof(BF16) + 2 * 8 * 16 * sizeof(float);
+// Stage only the compact [rotated_K(128), V(512)] record once in shared memory
+// and keep each warp's 128-dim Q slice in registers (32 regs) + 1 KB k_norm in
+// shared memory. This eliminates all global Q/k_norm loads inside the KV loop
+// while fitting 8-row CTAs (512 threads) in <=128 regs with cp.async/TMA overlap.
+template <unsigned RowPairs>
+constexpr unsigned global_shared_bytes() {
+  // compact[32*648] BF16 (41472)
+  // + qk_buf/probabilities: max(RowPairs*4*16*16*4, RowPairs*16*32*2) = RowPairs*4096
+  // + warp_maxima[RowPairs*64] float + warp_sums[RowPairs*64] float = RowPairs*512
+  // + shared_k_norm[512] BF16 (1024)
+  return kKeysPerTile * 648 * sizeof(BF16) +
+         RowPairs * 4 * 16 * 16 * sizeof(float) +
+         2 * RowPairs * 4 * 16 * sizeof(float) +
+         512 * sizeof(BF16);
+}
+constexpr unsigned kGlobalSharedBytes = global_shared_bytes<2>();
 constexpr unsigned kGlobalFp8SharedBytes = kGlobalSharedBytes + kCompactTileBytes;
 
 __device__ __forceinline__ unsigned pair_bits(const BF16* address) {
@@ -607,52 +641,55 @@ __device__ __forceinline__ void matrix_load_b(unsigned (&b)[2], const BF16* addr
         : "=r"(b[0]), "=r"(b[1]) : "r"(shared));
 }
 
-template <bool Paged, unsigned Heads = kHeads>
-__device__ __forceinline__ void global_four_rows_body(
+template <bool Paged, unsigned RowPairs, unsigned Heads = kHeads, bool Frozen = false>
+__device__ __forceinline__ void global_rows_body(
     const BF16* query, const BF16* staged_key, const BF16* staged_value,
     Cache cache, const BF16* k_norm, std::uint32_t base, std::uint32_t rows,
     std::uint32_t first_row, std::uint32_t splits,
     float* partial, float* maxima, float* denominators,
     unsigned grid_x, unsigned grid_y, unsigned grid_z) {
-  constexpr unsigned D = 512, Stride = 520, KvHeads = Heads / 8;
+  constexpr unsigned Threads = RowPairs * 4 * kWarp;
+  constexpr unsigned RowsPerBlock = RowPairs * 2;
+  constexpr unsigned D = 512, Stride = 648, KvHeads = Heads / 8;
   extern __shared__ __align__(32) unsigned char workspace[];
-  auto* keys = reinterpret_cast<BF16*>(workspace);
-  auto* values = keys + kKeysPerTile * Stride;
-  auto* warp_maxima = reinterpret_cast<float*>(values + kKeysPerTile * Stride);
-  auto* warp_sums = warp_maxima + 8 * 16;
-  auto* raw = reinterpret_cast<BF16*>(warp_sums + 8 * 16);
-  auto* probabilities = keys;
+  auto* compact = reinterpret_cast<BF16*>(workspace);
+  auto* qk_buf = reinterpret_cast<float*>(compact + kKeysPerTile * Stride);
+  auto* probabilities = reinterpret_cast<BF16*>(qk_buf);
+  auto* warp_maxima = qk_buf + RowPairs * 4 * 16 * 16;
+  auto* warp_sums = warp_maxima + RowPairs * 4 * 16;
+  auto* shared_k_norm = reinterpret_cast<BF16*>(warp_sums + RowPairs * 4 * 16);
+  auto* raw = shared_k_norm + 512;
   const unsigned head = grid_x, warp = threadIdx.x / kWarp, lane = threadIdx.x % kWarp;
   const unsigned pair = warp / 4, column_warp = warp % 4;
   const unsigned query_head = head * 8 + lane / 4;
-  const unsigned group_first = first_row + grid_y * 4;
+  const unsigned group_first = first_row + grid_y * RowsPerBlock;
   const unsigned row0 = group_first + pair * 2;
-  const unsigned last = base + min(rows - 1, group_first + 3);
-  const unsigned thread_dimension = (threadIdx.x * 8) % D;
-  const bool thread_rotated = thread_dimension < 64 ||
-                              (thread_dimension >= 256 && thread_dimension < 320);
-  const uint4 norm = thread_rotated ? uint4{} : load_eight(k_norm + thread_dimension);
-  // Each four-warp group computes a 16-query matrix (two rows, eight GQA
-  // heads). Keep Q and the 16x512 output in their MMA register layout.
-  unsigned q[32][4];
+  const unsigned last = Frozen ? base - 1 : base + min(rows - 1, group_first + RowsPerBlock - 1);
+  for (unsigned d = threadIdx.x; d < D; d += Threads)
+    shared_k_norm[d] = k_norm[d];
+  // Each column_warp owns 128 dims (8 k-steps) of Q in registers (32 regs total).
+  unsigned q_local[8][4];
+  {
+    const BF16* const q0_base = query + (std::size_t(query_head) * rows + min(row0, rows - 1)) * D;
+    const BF16* const q1_base = query + (std::size_t(query_head) * rows + min(row0 + 1, rows - 1)) * D;
 #pragma unroll
-  for (unsigned k = 0; k < 32; ++k) {
-    const unsigned d = k * 16 + (lane % 4) * 2;
-    const auto* q0 = query + (std::size_t(query_head) * rows + min(row0, rows - 1)) * D;
-    const auto* q1 = query + (std::size_t(query_head) * rows + min(row0 + 1, rows - 1)) * D;
-    q[k][0] = pair_bits(q0 + d);
-    q[k][1] = pair_bits(q1 + d);
-    q[k][2] = pair_bits(q0 + d + 8);
-    q[k][3] = pair_bits(q1 + d + 8);
+    for (unsigned ki = 0; ki < 8; ++ki) {
+      const unsigned d = (column_warp * 8 + ki) * 16 + (lane % 4) * 2;
+      q_local[ki][0] = pair_bits(q0_base + d);
+      q_local[ki][1] = pair_bits(q1_base + d);
+      q_local[ki][2] = pair_bits(q0_base + d + 8);
+      q_local[ki][3] = pair_bits(q1_base + d + 8);
+    }
   }
+
   float numerator[16][4]{};
   float maximum[2]{-CUDART_INF_F, -CUDART_INF_F}, denominator[2]{};
 
   __shared__ std::uint64_t compact_barrier;
   unsigned phase = 0;
   init_compact_barrier(&compact_barrier);
-  bool ready = stage_compact_tile<Paged>(raw, &compact_barrier, cache, head,
-                                        grid_z * kKeysPerTile, base);
+  bool ready = stage_compact_tile<Paged, Threads>(raw, &compact_barrier, cache, head,
+                                                  grid_z * kKeysPerTile, base);
 
   for (unsigned begin = grid_z * kKeysPerTile; begin <= last;
        begin += splits * kKeysPerTile) {
@@ -661,84 +698,58 @@ __device__ __forceinline__ void global_four_rows_body(
     const BF16* committed = ready ? raw :
         begin < base ? compact_record<Paged>(cache, head, begin) : nullptr;
     bool nonfinite = false;
-    // Stage eight elements per copy, amortizing page/row addressing. Each
-    // vector lies entirely inside or outside the rotated K dimensions.
     if (ready) {
-      // Complete committed tiles need no per-vector tail, format, alignment
-      // or staged-row checks. Dimension and normalization are loop-invariant.
-      const unsigned d = thread_dimension;
-      for (unsigned token = threadIdx.x / 64; token < kKeysPerTile; token += 4) {
-        const auto v = load_compact_shared_eight(raw, token, 128 + d);
-        uint4 k;
-        if (thread_rotated)
-          k = load_compact_shared_eight(raw, token, d < 64 ? d : d - 192);
-        else {
-          auto* kp = reinterpret_cast<__nv_bfloat162*>(&k);
-          const auto* vp = reinterpret_cast<const __nv_bfloat162*>(&v);
-          const auto* np = reinterpret_cast<const __nv_bfloat162*>(&norm);
-#pragma unroll
-          for (unsigned pair = 0; pair < 4; ++pair) kp[pair] = __hmul2(vp[pair], np[pair]);
-        }
-        *reinterpret_cast<uint4*>(keys + token * Stride + d) = k;
-        *reinterpret_cast<uint4*>(values + token * Stride + d) = v;
+#pragma unroll 2
+      for (unsigned vec = threadIdx.x; vec < kKeysPerTile * 80; vec += Threads) {
+        const unsigned token = vec / 80;
+        const unsigned col = (vec % 80) * 8;
+        *reinterpret_cast<uint4*>(compact + token * Stride + col) =
+            load_compact_shared_eight(raw, token, col);
       }
-    } else for (unsigned i = threadIdx.x * 8; i < kKeysPerTile * D; i += kThreads * 8) {
-      const unsigned token = i / D, position = begin + token, d = i % D;
-      uint4 v{}, k{};
-      if (token < count) {
-        const bool rotated = d < 64 || (d >= 256 && d < 320);
-        const BF16* source;
-        const BF16* rotated_key = nullptr;
-        if (position >= base) {
-          source = staged_value + (std::size_t(position - base) * KvHeads + head) * D + d;
-          if (rotated)
-            rotated_key = staged_key + (std::size_t(head) * rows + position - base) * D + d;
-        } else {
-          const BF16* compact = committed + std::size_t(token) * kv_cache::row_words(640, cache.format, 2);
-          source = compact + 128 + d;
-          if (rotated) rotated_key = compact + (d < 64 ? d : d - 192);
-        }
-        const auto* record = position < base ? committed + std::size_t(token) *
-            kv_cache::row_words(640, cache.format, 2) : nullptr;
-        v = position < base ? kv_storage::load_eight(record, 128 + d, 640, cache.format, 128)
-                            : load_eight(source);
-        if (rotated) k = position < base
-            ? kv_storage::load_eight(record, d < 64 ? d : d - 192, 640, cache.format, 128)
-            : load_eight(rotated_key);
-        else {
-          auto* kp = reinterpret_cast<__nv_bfloat162*>(&k);
-          const auto* vp = reinterpret_cast<const __nv_bfloat162*>(&v);
-          const auto* np = reinterpret_cast<const __nv_bfloat162*>(&norm);
+    } else {
+#pragma unroll 1
+      for (unsigned vec = threadIdx.x; vec < kKeysPerTile * 80; vec += Threads) {
+        const unsigned token = vec / 80;
+        const unsigned col = (vec % 80) * 8;
+        const unsigned position = begin + token;
+        uint4 v{};
+        if (token < count) {
+          if (!Frozen && position >= base) {
+            if (col < 128) {
+              const unsigned kd = col < 64 ? col : col + 192;
+              v = load_eight(staged_key + (std::size_t(head) * rows + position - base) * D + kd);
+            } else {
+              const unsigned vd = col - 128;
+              v = load_eight(staged_value + (std::size_t(position - base) * KvHeads + head) * D + vd);
+              auto* words = reinterpret_cast<unsigned*>(&v);
 #pragma unroll
-          for (unsigned pair = 0; pair < 4; ++pair) kp[pair] = __hmul2(vp[pair], np[pair]);
+              for (unsigned p = 0; p < 4; ++p) {
+                const bool bad_lo = (words[p] & 0x7f80U) == 0x7f80U;
+                const bool bad_hi = (words[p] & 0x7f800000U) == 0x7f800000U;
+                nonfinite |= bad_lo || bad_hi;
+                if (bad_lo) words[p] &= 0xffff0000U;
+                if (bad_hi) words[p] &= 0x0000ffffU;
+              }
+            }
+          } else {
+            const auto* record = committed + std::size_t(token) *
+                kv_cache::row_words(640, cache.format, 2);
+            v = kv_storage::load_eight(record, col, 640, cache.format, 128);
+          }
         }
+        *reinterpret_cast<uint4*>(compact + token * Stride + col) = v;
       }
-      *reinterpret_cast<uint4*>(keys + token * Stride + d) = k;
-      // A future nonfinite value must not contaminate a masked tensor P*V.
-      // Restore its contribution only for the rows that actually see it.
-      auto* words = reinterpret_cast<unsigned*>(&v);
-      if (position >= base) {
-#pragma unroll
-        for (unsigned pair = 0; pair < 4; ++pair) {
-          const bool bad_lo = (words[pair] & 0x7f80U) == 0x7f80U;
-          const bool bad_hi = (words[pair] & 0x7f800000U) == 0x7f800000U;
-          nonfinite |= bad_lo || bad_hi;
-          if (bad_lo) words[pair] &= 0xffff0000U;
-          if (bad_hi) words[pair] &= 0x0000ffffU;
-        }
-      }
-      *reinterpret_cast<uint4*>(values + token * Stride + d) = v;
     }
     bool has_nonfinite = false;
-    if (begin + count > base)
+    if (!Frozen && begin + count > base)
       has_nonfinite = __syncthreads_or(nonfinite);
     else
       __syncthreads();
 
-    // The shared K/V matrices no longer depend on raw. Overlap the next
-    // packed copy with QK/PV, retaining L2 prefetch for the direct reader.
+    // Overlap next tile's packed FP8 copy with QK/softmax/PV on the current tile.
     const unsigned prefetch_begin = begin + splits * kKeysPerTile;
-    ready = stage_compact_tile<Paged>(raw, &compact_barrier, cache, head, prefetch_begin, base);
+    ready = stage_compact_tile<Paged, Threads>(raw, &compact_barrier, cache, head,
+                                               prefetch_begin, base);
     if (!ready && prefetch_begin < base && prefetch_begin <= last) {
       const auto* prefetch_row = compact_record<Paged>(cache, head, prefetch_begin);
       constexpr unsigned LineBytes = 128;
@@ -747,18 +758,72 @@ __device__ __forceinline__ void global_four_rows_body(
           kv_cache::row_bytes(640, cache.format, 2);
 #pragma unroll 1
       for (unsigned offset = threadIdx.x * LineBytes; offset < prefetch_bytes;
-           offset += kThreads * LineBytes)
+           offset += Threads * LineBytes)
         prefetch_l2(
             reinterpret_cast<const unsigned char*>(prefetch_row) + offset);
     }
 
     float score[4]{};
+    // Each column_warp computes partial QK over its 128 dims for 16 keys per half,
+    // then reduces across the 4 column_warps in shared memory.
+#pragma unroll 1
+    for (unsigned half = 0; half < 2; ++half) {
+      float part[2][4]{};
 #pragma unroll
-    for (unsigned k = 0; k < 32; ++k) {
-      unsigned key[2];
-      matrix_load_b<false>(key, keys + (column_warp * 8 + lane % 8) * Stride +
-          k * 16 + ((lane / 8) % 2) * 8);
-      mma_16x8(score, q[k], key);
+      for (unsigned ki = 0; ki < 8; ++ki) {
+        const unsigned k = column_warp * 8 + ki;
+        const unsigned d_base = k * 16;
+        const unsigned d = d_base + (lane % 4) * 2;
+        const bool rotated = (k < 4) || (k >= 16 && k < 20);
+        const unsigned compact_col =
+            d_base < 64 ? d_base : d_base < 256 ? d_base + 128 : d_base < 320 ? d_base - 192 : d_base + 128;
+        const auto n0 = *reinterpret_cast<const __nv_bfloat162*>(shared_k_norm + d);
+        const auto n1 = *reinterpret_cast<const __nv_bfloat162*>(shared_k_norm + d + 8);
+#pragma unroll
+        for (unsigned nk = 0; nk < 2; ++nk) {
+          unsigned key[2];
+          matrix_load_b<false>(key, compact + ((half * 2 + nk) * 8 + lane % 8) * Stride +
+              compact_col + ((lane / 8) % 2) * 8);
+          if (!rotated) {
+            const auto k0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&key[0]), n0);
+            const auto k1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&key[1]), n1);
+            key[0] = reinterpret_cast<const unsigned&>(k0);
+            key[1] = reinterpret_cast<const unsigned&>(k1);
+          }
+          mma_16x8(part[nk], q_local[ki], key);
+        }
+      }
+      // Store partial [16 head_rows x 16 tokens] for this column_warp.
+#pragma unroll
+      for (unsigned nk = 0; nk < 2; ++nk) {
+#pragma unroll
+        for (unsigned r = 0; r < 2; ++r) {
+          const unsigned row16 = lane / 4 + r * 8;
+          const unsigned tok16 = nk * 8 + (lane % 4) * 2;
+          float* dst = qk_buf + ((pair * 4 + column_warp) * 16 + row16) * 16 + tok16;
+          dst[0] = part[nk][r * 2];
+          dst[1] = part[nk][r * 2 + 1];
+        }
+      }
+      __syncthreads();
+      if (column_warp / 2 == half) {
+        const unsigned nk = column_warp % 2;
+#pragma unroll
+        for (unsigned r = 0; r < 2; ++r) {
+          const unsigned row16 = lane / 4 + r * 8;
+          const unsigned tok16 = nk * 8 + (lane % 4) * 2;
+          float s0 = 0.0F, s1 = 0.0F;
+#pragma unroll
+          for (unsigned w = 0; w < 4; ++w) {
+            const float* src = qk_buf + ((pair * 4 + w) * 16 + row16) * 16 + tok16;
+            s0 += src[0];
+            s1 += src[1];
+          }
+          score[r * 2] = s0;
+          score[r * 2 + 1] = s1;
+        }
+      }
+      __syncthreads();
     }
 #pragma unroll
     for (unsigned r = 0; r < 2; ++r) {
@@ -766,7 +831,7 @@ __device__ __forceinline__ void global_four_rows_body(
 #pragma unroll
       for (unsigned c = 0; c < 2; ++c) {
         const unsigned token = column_warp * 8 + (lane % 4) * 2 + c;
-        if (row >= rows || token >= count || begin + token > base + row)
+        if (row >= rows || token >= count || (!Frozen && begin + token > base + row))
           score[r * 2 + c] = -CUDART_INF_F;
       }
       float local = fmaxf(score[r * 2], score[r * 2 + 1]);
@@ -786,7 +851,8 @@ __device__ __forceinline__ void global_four_rows_body(
 #pragma unroll
       for (unsigned c = 0; c < 2; ++c) {
         const unsigned token = column_warp * 8 + (lane % 4) * 2 + c;
-        const bool visible = row0 + r < rows && token < count && begin + token <= base + row0 + r;
+        const bool visible = row0 + r < rows && token < count &&
+                             (Frozen || begin + token <= base + row0 + r);
         const float p = visible ? expf(score[r * 2 + c] - next) : 0.0F;
         probabilities[(pair * 16 + lane / 4 + r * 8) * 32 + token] = __float2bfloat16_rn(p);
         sum += p;
@@ -811,7 +877,7 @@ __device__ __forceinline__ void global_four_rows_body(
 #pragma unroll
       for (unsigned c = 0; c < 4; ++c) numerator[n][c] *= alpha[c / 2];
     }
-#pragma unroll
+#pragma unroll 1
     for (unsigned k = 0; k < 2; ++k) {
       unsigned p[4];
       matrix_load_a(p, probabilities + pair * 16 * 32 + (lane % 16) * 32 +
@@ -819,13 +885,12 @@ __device__ __forceinline__ void global_four_rows_body(
 #pragma unroll
       for (unsigned n = 0; n < 16; ++n) {
         unsigned v[2];
-        matrix_load_b<true>(v, values + (k * 16 + lane % 16) * Stride + column_warp * 8 + n * 32);
+        matrix_load_b<true>(v, compact + (k * 16 + lane % 16) * Stride + 128 +
+            column_warp * 8 + n * 32);
         mma_16x8(numerator[n], p, v);
       }
     }
-    if (has_nonfinite) {
-      // Restore visible nonfinite values after the finite tensor product;
-      // masked future rows must not contaminate earlier queries through 0*NaN.
+    if (!Frozen && has_nonfinite) {
       for (unsigned token = 0; token < count; ++token) {
         if (begin + token < base) continue;
         const auto* source = staged_value + (std::size_t(begin + token - base) * KvHeads + head) * D;
@@ -850,7 +915,7 @@ __device__ __forceinline__ void global_four_rows_body(
 #pragma unroll
   for (unsigned r = 0; r < 2; ++r) {
     if (row0 + r >= rows) continue;
-    const std::size_t result = (std::size_t(grid_y * 4 + pair * 2 + r) * Heads + query_head) * splits + grid_z;
+    const std::size_t result = (std::size_t(grid_y * RowsPerBlock + pair * 2 + r) * Heads + query_head) * splits + grid_z;
 #pragma unroll
     for (unsigned n = 0; n < 16; ++n) {
       const unsigned d = column_warp * 8 + n * 32 + (lane % 4) * 2;
@@ -863,30 +928,45 @@ __device__ __forceinline__ void global_four_rows_body(
   }
 }
 
-template <bool Paged>
-__global__ __launch_bounds__(kThreads, 1) void global_four_rows(
+template <bool Paged, unsigned Heads = kHeads>
+__device__ __forceinline__ void global_four_rows_body(
+    const BF16* query, const BF16* staged_key, const BF16* staged_value,
+    Cache cache, const BF16* k_norm, std::uint32_t base, std::uint32_t rows,
+    std::uint32_t first_row, std::uint32_t splits,
+    float* partial, float* maxima, float* denominators,
+    unsigned grid_x, unsigned grid_y, unsigned grid_z) {
+  global_rows_body<Paged, 2, Heads, false>(query, staged_key, staged_value,
+      cache, k_norm, base, rows, first_row, splits, partial, maxima,
+      denominators, grid_x, grid_y, grid_z);
+}
+
+template <bool Paged, unsigned RowPairs, bool Frozen = false>
+__global__ __launch_bounds__(RowPairs * 128, 1) void global_rows_kernel(
     const BF16* query, const BF16* staged_key, const BF16* staged_value,
     Cache cache, const BF16* k_norm, std::uint32_t base, std::uint32_t rows,
     std::uint32_t first_row, std::uint32_t splits,
     float* partial, float* maxima, float* denominators) {
-  global_four_rows_body<Paged>(query, staged_key, staged_value, cache, k_norm,
-      base, rows, first_row, splits, partial, maxima, denominators,
-      blockIdx.x, blockIdx.y, blockIdx.z);
+  global_rows_body<Paged, RowPairs, kHeads, Frozen>(query, staged_key, staged_value,
+      cache, k_norm, base, rows, first_row, splits, partial, maxima,
+      denominators, blockIdx.x, blockIdx.y, blockIdx.z);
 }
 
-template <bool Paged>
-void launch_global_four_rows(dim3 grid, const BF16* query, const BF16* staged_key,
+template <bool Paged, unsigned RowPairs, bool Frozen = false>
+void launch_global_rows(dim3 grid, const BF16* query, const BF16* staged_key,
     const BF16* staged_value, Cache cache, const BF16* k_norm, unsigned base,
     unsigned rows, unsigned first, unsigned splits, float* partial,
     float* maxima, float* denominators, cudaStream_t stream) {
-  static const auto status = cudaFuncSetAttribute(global_four_rows<Paged>,
-      cudaFuncAttributeMaxDynamicSharedMemorySize, kGlobalFp8SharedBytes);
+  constexpr unsigned kBaseShared = global_shared_bytes<RowPairs>();
+  constexpr unsigned kFp8Shared = kBaseShared + kCompactTileBytes;
+  static const auto status = cudaFuncSetAttribute(
+      global_rows_kernel<Paged, RowPairs, Frozen>,
+      cudaFuncAttributeMaxDynamicSharedMemorySize, kFp8Shared);
   if (status != cudaSuccess)
     throw std::runtime_error(std::string("MTP shared attention: ") + cudaGetErrorString(status));
   const auto shared = cache.format == kv_cache::Format::fp8
-      ? kGlobalFp8SharedBytes : kGlobalSharedBytes;
-  global_four_rows<Paged><<<grid, kThreads, shared, stream>>>(query,
-      staged_key, staged_value, cache, k_norm, base, rows, first, splits,
+      ? kFp8Shared : kBaseShared;
+  global_rows_kernel<Paged, RowPairs, Frozen><<<grid, RowPairs * 128, shared, stream>>>(
+      query, staged_key, staged_value, cache, k_norm, base, rows, first, splits,
       partial, maxima, denominators);
 }
 
@@ -1327,7 +1407,8 @@ std::size_t scratch_bytes(std::uint32_t rows, std::uint32_t context) {
   if (!rows || rows > mtp_target::kMaxVerifierRows || !context ||
       context > kMaxContext)
     throw std::invalid_argument("MTP attention scratch geometry outside capacity");
-  return bytes_for(rows, splits_for(context), 512);
+  const auto max_splits = rows == 1 ? std::min(splits_for(context), 128U) : splits_for(context);
+  return bytes_for(rows, max_splits, 512);
 }
 
 static unsigned checked_splits(const BF16* query, const BF16* staged_key, const BF16* staged_value,
@@ -1371,7 +1452,7 @@ std::size_t frozen_scratch_bytes(unsigned heads, std::uint32_t context) {
   // The existing local planner includes one row when sizing frozen splits.
   // At L=32 its two 256-wide splits need slightly more than one 512-wide
   // global split. Cover both without changing the established split policy.
-  return std::max(bytes_for(1, splits_for(context), 512, heads),
+  return std::max(bytes_for(1, std::min(splits_for(context), 128U), 512, heads),
       bytes_for(1, default_splits(context, 1, false, true), 256, heads));
 }
 
@@ -1652,48 +1733,55 @@ static void run_impl(const BF16* query, const BF16* staged_key, const BF16* stag
       k_norm, base, rows, kind, context, scratch, bytes, frozen);
   const bool global = kind == gemma4_31b::AttentionKind::global;
   const unsigned D = global ? 512 : 256;
-  // Multi-row calls share four rows per KV tile. Single rows and frozen
-  // assistant calls keep the smaller specialization.
-  const bool share_rows = global && rows >= 2;
   for (unsigned first = 0; first < rows; first += kQueryTileRows) {
     const unsigned count = std::min(kQueryTileRows, rows - first);
     const std::size_t entries = std::size_t(count) * kHeads * splits;
     auto* partial = static_cast<float*>(scratch);
     auto* maxima = partial + entries * D;
     auto* denominators = maxima + entries;
-    const dim3 grid(global ? 4 : 16, share_rows ? (count + 3) / 4 : count, splits);
-    if (global && cache.page_pool) {
-      if (frozen)
-        partial_attention<true, true, true><<<grid, kThreads, 0, stream>>>(
-            query, nullptr, nullptr, cache, k_norm, base, rows, first,
-            splits, partial, maxima, denominators);
-      else if (share_rows)
-        launch_global_four_rows<true>(grid,
-            query, staged_key, staged_value, cache, k_norm, base, rows, first,
-            splits, partial, maxima, denominators, stream);
-      else
-        partial_attention<true, true><<<grid, kThreads, 0, stream>>>(
-            query, staged_key, staged_value, cache, k_norm, base, rows, first,
-            splits, partial, maxima, denominators);
-    } else if (global) {
-      if (frozen)
-        partial_attention<true, false, true><<<grid, kThreads, 0, stream>>>(
-            query, nullptr, nullptr, cache, k_norm, base, rows, first,
-            splits, partial, maxima, denominators);
-      else if (share_rows)
-        launch_global_four_rows<false>(grid,
-            query, staged_key, staged_value, cache, k_norm, base, rows, first,
-            splits, partial, maxima, denominators, stream);
-      else
-        partial_attention<true, false><<<grid, kThreads, 0, stream>>>(
-            query, staged_key, staged_value, cache, k_norm, base, rows, first,
-            splits, partial, maxima, denominators);
+    if (global) {
+      const bool paged = cache.page_pool != nullptr;
+      if (frozen) {
+        const dim3 grid(4, count, splits);
+        if (paged)
+          launch_global_rows<true, 1, true>(grid, query, nullptr, nullptr, cache,
+              k_norm, base, rows, first, splits, partial, maxima, denominators, stream);
+        else
+          launch_global_rows<false, 1, true>(grid, query, nullptr, nullptr, cache,
+              k_norm, base, rows, first, splits, partial, maxima, denominators, stream);
+      } else if (count > 4) {
+        const dim3 grid(4, (count + 7) / 8, splits);
+        if (paged)
+          launch_global_rows<true, 4, false>(grid, query, staged_key, staged_value, cache,
+              k_norm, base, rows, first, splits, partial, maxima, denominators, stream);
+        else
+          launch_global_rows<false, 4, false>(grid, query, staged_key, staged_value, cache,
+              k_norm, base, rows, first, splits, partial, maxima, denominators, stream);
+      } else if (rows >= 2) {
+        const dim3 grid(4, (count + 3) / 4, splits);
+        if (paged)
+          launch_global_rows<true, 2, false>(grid, query, staged_key, staged_value, cache,
+              k_norm, base, rows, first, splits, partial, maxima, denominators, stream);
+        else
+          launch_global_rows<false, 2, false>(grid, query, staged_key, staged_value, cache,
+              k_norm, base, rows, first, splits, partial, maxima, denominators, stream);
+      } else {
+        const dim3 grid(4, count, splits);
+        if (paged)
+          partial_attention<true, true><<<grid, kThreads, 0, stream>>>(
+              query, staged_key, staged_value, cache, k_norm, base, rows, first,
+              splits, partial, maxima, denominators);
+        else
+          partial_attention<true, false><<<grid, kThreads, 0, stream>>>(
+              query, staged_key, staged_value, cache, k_norm, base, rows, first,
+              splits, partial, maxima, denominators);
+      }
     } else if (rows > 1) {
       local_eight_rows<<<dim3(16, (count + 7) / 8, splits), kThreads, 0, stream>>>(
           query, staged_key, staged_value, cache, base, rows, first,
           splits, partial, maxima, denominators);
     } else {
-      partial_attention<false, false><<<grid, kThreads, 0, stream>>>(
+      partial_attention<false, false><<<dim3(16, count, splits), kThreads, 0, stream>>>(
           query, staged_key, staged_value, cache, k_norm, base, rows, first,
           splits, partial, maxima, denominators);
     }

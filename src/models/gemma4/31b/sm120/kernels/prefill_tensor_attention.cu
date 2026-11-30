@@ -1,4 +1,5 @@
 #include "prefill_common.cuh"
+#include "prefill_flash_sm86.cuh"
 
 namespace gewell::prefill_primitives {
 namespace {
@@ -419,6 +420,31 @@ void causal_gqa_attention_cached_chunk_tensor_impl(
   // Ampere supports FP8 cache storage via conversion, but not FP8 matmuls.
   if (fp8) fail("tensor attention", "this target supports BF16 compute only");
 #endif
+  if (!fp8 && !Image && flash_sm86::is_sm86_device()) {
+    if constexpr (Local && HeadSize == 256 && KvHeads == 16 &&
+                  CacheLayout == TensorCacheLayout::separate) {
+      flash_sm86::launch_local_256(
+          query_head_major, current_key_head_major, current_value_token_major,
+          key_cache, value_cache, base_position, token_count, cache_capacity,
+          context_token_major, stream, format);
+      check_cuda(cudaGetLastError(), "SM86 flash local attention launch");
+      return;
+    } else if constexpr (!Local && HeadSize == 512 && KvHeads == 4) {
+      constexpr bool kCompact = CacheLayout != TensorCacheLayout::separate;
+      constexpr bool kPaged = CacheLayout == TensorCacheLayout::paged_compact_global;
+      flash_sm86::launch_global_512<kPaged, kCompact>(
+          query_head_major, current_key_head_major, current_value_token_major,
+          key_cache, value_cache,
+          paged_cache ? paged_cache->page_offsets : nullptr,
+          global_k_norm_scale,
+          paged_cache ? paged_cache->page_tokens : 0,
+          paged_cache ? paged_cache->layer_offset_elements : 0,
+          base_position, token_count, cache_capacity,
+          context_token_major, stream, format);
+      check_cuda(cudaGetLastError(), "SM86 flash global attention launch");
+      return;
+    }
+  }
   static_assert(gemma4_31b::kQueryHeadCount % KvHeads == 0);
   static_assert((CacheLayout != TensorCacheLayout::compact_global &&
                  CacheLayout != TensorCacheLayout::paged_compact_global) ||
