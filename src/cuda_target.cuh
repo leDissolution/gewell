@@ -56,11 +56,13 @@ class DeviceAllocation {
 
 bool validate_cuda_target(bool required) {
   constexpr std::string_view configured_arch = GEWELL_CUDA_ARCHITECTURE;
-  const bool supports_sm86 = configured_arch.find("86-real") != std::string_view::npos;
-  const bool supports_sm120 = configured_arch.find("120a-real") != std::string_view::npos;
-  if (!supports_sm86 && !supports_sm120) {
+  const bool supports_sm80_plus =
+      configured_arch.find("80") != std::string_view::npos;
+  const bool supports_sm120 =
+      configured_arch.find("120a-real") != std::string_view::npos;
+  if (!supports_sm80_plus && !supports_sm120) {
     console::message(std::string("configured CUDA architecture is ") +
-                     std::string(configured_arch) + ", expected 86-real and/or 120a-real", true);
+                     std::string(configured_arch) + ", expected SM 8.0+ and/or 120a-real", true);
     return false;
   }
 
@@ -88,7 +90,7 @@ bool validate_cuda_target(bool required) {
     return false;
   }
   const int device_sm = properties.major * 10 + properties.minor;
-  const bool supported = (device_sm == 86 && supports_sm86) ||
+  const bool supported = (device_sm >= 80 && supports_sm80_plus) ||
                          (device_sm == 120 && supports_sm120);
   if (!supported) {
     console::message(std::string("CUDA device 0 is compute capability ") +
@@ -115,9 +117,12 @@ bool validate_cuda_target(bool required) {
     return false;
   }
   const int expected_arch = device_sm * 10;
-  if (compiled_arch != expected_arch) {
+  const bool arch_ok = (device_sm == 120)
+                           ? (compiled_arch == 1200)
+                           : (compiled_arch >= 800 && compiled_arch <= expected_arch);
+  if (!arch_ok) {
     console::message(std::string("kernel was compiled for sm_") + std::to_string(compiled_arch) +
-                     ", expected sm_" + std::to_string(expected_arch), true);
+                     ", incompatible with sm_" + std::to_string(expected_arch), true);
     return false;
   }
 

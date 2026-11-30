@@ -40,10 +40,12 @@ inline void write_exclusive(const std::filesystem::path& path, const void* data,
 
 inline int validate_cuda_device() {
   constexpr std::string_view configured_arch = GEWELL_CUDA_ARCHITECTURE;
-  const bool supports_sm86 = configured_arch.find("86-real") != std::string_view::npos;
-  const bool supports_sm120 = configured_arch.find("120a-real") != std::string_view::npos;
-  if (!supports_sm86 && !supports_sm120) {
-    fail("CUDA target", "binary was not configured for 86-real or 120a-real");
+  const bool supports_sm80_plus =
+      configured_arch.find("80") != std::string_view::npos;
+  const bool supports_sm120 =
+      configured_arch.find("120a-real") != std::string_view::npos;
+  if (!supports_sm80_plus && !supports_sm120) {
+    fail("CUDA target", "binary was not configured for SM 8.0+ or 120a-real");
   }
   int count = 0;
   check_cuda(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
@@ -54,7 +56,8 @@ inline int validate_cuda_device() {
   check_cuda(cudaGetDeviceProperties(&properties, 0),
              "cudaGetDeviceProperties");
   const int device_sm = properties.major * 10 + properties.minor;
-  if (!((device_sm == 86 && supports_sm86) || (device_sm == 120 && supports_sm120))) {
+  if (!((device_sm >= 80 && supports_sm80_plus) ||
+        (device_sm == 120 && supports_sm120))) {
     fail("CUDA target", "device 0 is sm_" + std::to_string(device_sm) +
                             ", unsupported by configured target " + std::string(configured_arch));
   }

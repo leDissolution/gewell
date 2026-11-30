@@ -138,11 +138,12 @@ dequantization scales in order:
    unobserved expert projections have no default scale and need a source scale,
    override, or BF16 mask entry.
 
-### Convrot G32 bundles (SM86 and SM120)
+### Convrot G32 bundles (SM 8.0+ and SM 12.0)
 
 Gemma 4 31B convrot G32 bundles (`gemma4-31b-g32-v1`, using the standard
 `weights.gwt`, `manifest.json` `schema_version: 7`, and `tokenizer.json` layout)
-run on both **SM 8.6** (e.g. RTX 3090 24 GB) and **SM 12.0** (Blackwell). They
+run on **SM 8.0+** (Ampere, Ada, Hopper, etc., e.g. RTX 3090/4090, A100, H100)
+and **SM 12.0** (Blackwell). They
 apply H256 Hadamard rotation with group-32 symmetric INT4 (`uint8` group scales
 + FP32 row scales) for most projections and an untied quantized `lm_head`, keep
 `k_proj`, `v_proj`, and sensitive `down_proj` layers in H256-rotated per-row

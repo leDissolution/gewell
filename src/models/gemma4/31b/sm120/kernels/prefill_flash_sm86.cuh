@@ -859,7 +859,7 @@ inline bool is_sm86_device() {
       return 0;
     return major * 10 + minor;
   }();
-  return sm == 86;
+  return sm >= 80 && sm != 120;
 }
 
 inline void launch_local_256(

@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(CTest)
-option(GEWELL_ENABLE_CUDA "Build the CUDA (SM86/SM120) runtime and GPU tests" ON)
+option(GEWELL_ENABLE_CUDA "Build the CUDA (SM80+/SM120) runtime and GPU tests" ON)
 option(GEWELL_BUILD_DIAGNOSTICS "Build fixed oracle and profiling runners" ON)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 find_package(Threads REQUIRED)
@@ -245,12 +245,12 @@ endfunction()
 function(gewell_cuda_dual_arch_target target)
   target_include_directories(${target} PRIVATE include src)
   target_compile_features(${target} PRIVATE cxx_std_17 cuda_std_17)
-  target_compile_definitions(${target} PRIVATE GEWELL_CUDA_ARCHITECTURE="86-real,120a-real")
+  target_compile_definitions(${target} PRIVATE GEWELL_CUDA_ARCHITECTURE="80,86-real,89-real,90,120a-real")
   target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
   set_target_properties(${target} PROPERTIES
     CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO
     CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES CUDA_EXTENSIONS NO
-    CUDA_ARCHITECTURES "86-real;120a-real" CUDA_RUNTIME_LIBRARY Shared CUDA_SEPARABLE_COMPILATION OFF)
+    CUDA_ARCHITECTURES "80;86-real;89-real;90;120a-real" CUDA_RUNTIME_LIBRARY Shared CUDA_SEPARABLE_COMPILATION OFF)
 endfunction()
 
 add_library(gewell_embeddinggemma2_sm120 STATIC src/models/embeddinggemma2/sm120/encoder.cu

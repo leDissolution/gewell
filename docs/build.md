@@ -1,12 +1,13 @@
 # Build
 
-Build on Linux with an NVIDIA CUDA toolkit supporting `sm_86` and `sm_120a`
-(CUDA 12.8+; development uses CUDA 13.1). `gewell` builds dual-architecture:
+Build on Linux with an NVIDIA CUDA toolkit supporting SM 8.0+ and `sm_120a`
+(CUDA 12.8+; development uses CUDA 13.1). `gewell` builds multi-architecture:
 
 - **SM 12.0 (`sm_120a`)** (RTX PRO 6000 Blackwell, RTX 5090): runs all Gemma 4
   31B formats (BF16, FP8/NVFP4 `g0`, convrot G32), Gemma 4 26B A4B, and
   EmbeddingGemma 2.
-- **SM 8.6 (`sm_86`)** (RTX 3090 24 GB, etc.): runs Gemma 4 31B convrot G32
+- **SM 8.0+ (`sm_80`, `sm_86`, `sm_89`, `sm_90`, plus PTX)** (A100, RTX 3090,
+  RTX 4090, H100, etc.): runs Gemma 4 31B convrot G32
   bundles (`gemma4-31b-g32-v1`) with BF16 or W8 vision and BF16 or W8 MTP
   assistants.
 
