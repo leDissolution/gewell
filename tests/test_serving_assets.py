@@ -166,7 +166,7 @@ class ServingAssetsTests(unittest.TestCase):
         (self.output / "tokenizer_config.json").write_bytes(b"old weight snapshot tokenizer config")
         (self.output / "chat_template.jinja").write_bytes(b"old weight snapshot chat template")
         destination = self.root / "converted"
-        with patch.object(converter.bf16, "expected_tensor_specs", return_value=specs):
+        with patch.object(converter, "source_specs", return_value=specs):
             artifact, manifest_path = converter.convert(self.output, "", {}, destination, serving_snapshot=self.snapshot)
             manifest = load_json_object(manifest_path, canonical=True)
             self.assertTrue(artifact.is_file())

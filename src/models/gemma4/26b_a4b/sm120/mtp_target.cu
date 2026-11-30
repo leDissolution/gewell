@@ -15,6 +15,9 @@ class Target final : public mtp_cycle::BatchTarget {
         hidden_(std::size_t(capacity_)*kHiddenSize*sizeof(B)),
         logits_(std::size_t(capacity_)*kVocabSize*sizeof(B)) {}
   mtp_assistant::Model model() const override { return mtp_assistant::Model::gemma4_26b_a4b; }
+  std::uint32_t layer_count() const override { return kLayerCount; }
+  std::uint32_t assistant_local_layer() const override { return kLayerCount - 2; }
+  std::uint32_t assistant_global_layer() const override { return kLayerCount - 1; }
   mtp_assistant::Weights assistant_weights() const override { return assistant_; }
   std::size_t staging_bytes(std::uint32_t rows) const override { return mtp_staging_bytes(rows); }
   std::size_t scratch_bytes() const override { return hidden_.size()+logits_.size(); }

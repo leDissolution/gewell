@@ -11,10 +11,14 @@ class RuntimeBackend final : public runtime::ExecutionBackend {
   RuntimeBackend(const WeightArena& weights, const runtime::BatchLimits& limits,
                  nvfp4::ActivationPolicy policy)
       : weights_(weights), policy_(policy),
-        memory_(limits.kv_bytes, limits.capacity, limits.mtp_depth, limits.local_kv_format, limits.global_kv_format),
-        config_(compact_pool_config(memory_.committed_kv_bytes, limits.cpu_bytes, limits.index_bytes, limits.local_kv_format, limits.global_kv_format)),
+        memory_(cache_geometry(weights.layout()), limits.kv_bytes, limits.capacity, limits.mtp_depth, limits.local_kv_format, limits.global_kv_format),
+        config_(kv_cache::compact_pool_config(cache_geometry(weights.layout()), memory_.committed_kv_bytes, limits.cpu_bytes, limits.index_bytes, limits.local_kv_format, limits.global_kv_format)),
         execution_(memory_, limits.capacity, limits.mtp_depth) {
+    if (limits.mtp_depth && !weights.layout().supports_mtp())
+      fail("MTP", "MTP requires at least one local and one global layer");
     if (!limits.mtp_head.path.empty()) {
+      if (!weights.layout().standard())
+        fail("MTP head", "trained acceptance head requires the standard 60-layer layout");
       if (!limits.mtp_depth || !std::isfinite(limits.mtp_head.threshold) ||
           limits.mtp_head.threshold < 0 || limits.mtp_head.threshold > 1)
         fail("MTP head", "requires positive --mtp-depth and threshold in [0,1]");
@@ -50,8 +54,8 @@ class RuntimeBackend final : public runtime::ExecutionBackend {
   }
   kv_cache::PoolConfig cache_config() const override { return config_; }
   runtime::CacheStorageFactory cache_storage_factory() const override {
-    return [](const auto& config, auto& ledger, std::size_t offsets) {
-      return std::make_unique<runtime::PhysicalCache>(kCacheGeometry, config, ledger, offsets);
+    return [geometry = cache_geometry(weights_.layout())](const auto& config, auto& ledger, std::size_t offsets) {
+      return std::make_unique<runtime::PhysicalCache>(geometry, config, ledger, offsets);
     };
   }
   void allocate_staging() override { execution_.allocate_staging(); }
@@ -283,10 +287,11 @@ class RuntimeBackend final : public runtime::ExecutionBackend {
   const WeightArena& weights_;
   const nvfp4::ActivationPolicy policy_;
   const runtime::BackendLimits limits_{model::kVocabSize, primitives::kMaxContextTokenCount,
-      kMaxBatchRows, mtp_target::kMaxDepth, mtp_target::kMaxVerifierRows,
+      kMaxBatchRows, weights_.layout().supports_mtp() ? mtp_target::kMaxDepth : 0, mtp_target::kMaxVerifierRows,
       kMaxPrefillChunkTokens, kMaxPrefillBatchTokens, kLocalWindowTokens, kGenerationLogitRowBytes,
       {kGenerationStopTokenIds.begin(), kGenerationStopTokenIds.end()}, model::kVisionMaxSoftTokenCount,
-      {model::kHiddenSize, model::kAssistantHiddenSize, model::kLayerCount, {4, 12, 24, 40, 56}}};
+      {model::kHiddenSize, model::kAssistantHiddenSize, static_cast<std::uint32_t>(weights_.layout().layer_count()),
+       weights_.layout().standard() ? std::vector<std::uint32_t>{4, 12, 24, 40, 56} : std::vector<std::uint32_t>{}}};
   const BatchMemoryPlan memory_;
   const kv_cache::PoolConfig config_;
   std::unique_ptr<ExecutionCache> cache_;

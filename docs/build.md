@@ -1,23 +1,27 @@
 # Build
 
-Build on Linux with an NVIDIA CUDA toolkit that supports `sm_120a`. The
-development toolchain uses CUDA 13.1. The executable targets compute capability
-12.0, including RTX PRO 6000 Blackwell and RTX 5090.
+Build on Linux with an NVIDIA CUDA toolkit supporting `sm_86` and `sm_120a`
+(CUDA 12.8+; development uses CUDA 13.1). `gewell` builds dual-architecture:
 
-In theory, there is nothing that prevents you from building and running it on Windows, but it was not tested yet.
+- **SM 12.0 (`sm_120a`)** (RTX PRO 6000 Blackwell, RTX 5090): runs all Gemma 4
+  31B formats (BF16, FP8/NVFP4 `g0`, convrot G32), Gemma 4 26B A4B, and
+  EmbeddingGemma 2.
+- **SM 8.6 (`sm_86`)** (RTX 3090 24 GB, etc.): runs Gemma 4 31B convrot G32
+  bundles (`gemma4-31b-g32-v1`) with BF16 or W8 vision and BF16 or W8 MTP
+  assistants.
 
-Required tools and libraries:
+In theory, nothing prevents building and running on Windows, though it hasn't
+been tested yet.
 
-- CMake 3.25 or newer, a C++17 compiler supported by your CUDA toolkit, and Ninja
-  or Make.
-- CUDA development libraries, including cuBLAS and cuBLASLt, and a compatible
-  NVIDIA driver for execution.
-- cuDNN 9 development headers and libraries for the EmbeddingGemma 2 audio tower.
-- OpenSSL, libpng, libjpeg, and FFmpeg 8 development packages, plus `pkg-config`
-  and the `patch` command. Video decoding uses libavformat, libavcodec, libavutil
-  and libswscale; audio preparation also uses libswresample.
+## Dependencies
 
-On Debian/Ubuntu, the non-CUDA packages can be installed with:
+- CMake 3.25+, a C++17 compiler supported by your CUDA toolkit, and Ninja or Make.
+- CUDA toolkit (cuBLAS, cuBLASLt) and a compatible NVIDIA driver.
+- cuDNN 9 headers and libraries (for the EmbeddingGemma 2 audio tower).
+- OpenSSL, libpng, libjpeg, FFmpeg 8 dev packages (`libavformat`, `libavcodec`,
+  `libavutil`, `libswscale`, `libswresample`), `pkg-config`, and `patch`.
+
+On Debian/Ubuntu:
 
 ```bash
 sudo apt-get install build-essential cmake ninja-build patch pkg-config \
@@ -25,36 +29,21 @@ sudo apt-get install build-essential cmake ninja-build patch pkg-config \
   libavutil-dev libswscale-dev libswresample-dev
 ```
 
-The distribution must supply FFmpeg 8 development packages. Installing the
-`ffmpeg` executable alone does not provide the headers or `.pc` files used by
-CMake. Check discovery with:
+Verify FFmpeg 8 pkg-config metadata is visible:
 
 ```bash
 pkg-config --modversion libavformat libavcodec libavutil libswscale libswresample
 ```
 
-For a separate FFmpeg development installation, add
-`-DCMAKE_PREFIX_PATH=/path/to/ffmpeg/prefix` when configuring. This is saved in
-the build cache for later `cmake --build` calls; keep the installation outside
-temporary directories. The prefix must contain usable headers, libraries and
-pkg-config metadata.
+If FFmpeg or cuDNN live outside system paths, pass
+`-DCMAKE_PREFIX_PATH=/path/to/ffmpeg/prefix` and/or `-DCUDNN_ROOT=/path/to/cudnn`
+(or `.venv/lib/python3.12/site-packages/nvidia/cudnn` if installed via pip).
 
-If cuDNN is outside the system search path, also add
-`-DCUDNN_ROOT=/path/to/cudnn`, containing `include` and `lib` or `lib64`.
-The development environment's Python package can supply it at
-`.venv/lib/python3.12/site-packages/nvidia/cudnn` when that package is installed.
-Production execution links the native cuDNN library and does not invoke Python.
+CMake fetches XGrammar and CUTLASS during configure. To use local checkouts
+instead, pass `-DFETCHCONTENT_SOURCE_DIR_XGRAMMAR=...` (already patched with
+`vendor/xgrammar/unicode-escapes.patch`) and `-DFETCHCONTENT_SOURCE_DIR_CUTLASS=...`.
 
-CMake downloads XGrammar and CUTLASS sources during
-configuration. To use already downloaded
-sources, set `FETCHCONTENT_SOURCE_DIR_XGRAMMAR` and
-`FETCHCONTENT_SOURCE_DIR_CUTLASS` to their source directories. The XGrammar
-directory must already have `vendor/xgrammar/unicode-escapes.patch` applied
-when bypassing the download step.
-
-## Engine
-
-Run from the source checkout:
+## Build the engine
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -63,22 +52,20 @@ cmake --build build --target gewell --parallel 4
 build/gewell --help
 ```
 
-If CUDA is outside the compiler's search path, add
-`-DCMAKE_CUDA_COMPILER=/path/to/cuda/bin/nvcc` at configuration time. Lower the
-parallel job count if compilation exhausts host memory.
+Pass `-DCMAKE_CUDA_COMPILER=/path/to/nvcc` if `nvcc` isn't on `PATH`. Lower
+`--parallel` if compilation runs low on host RAM.
 
-Optionally install the executable into a chosen prefix:
+Optional install:
 
 ```bash
 cmake --install build --prefix "$HOME/.local"
 ```
 
-The executable dynamically links CUDA and native system libraries. Continue with
-[model preparation](models.md) and [server launch](launch.md).
+Next: [prepare a model bundle](models.md) and [launch the server](launch.md).
 
 ## Tests
 
-The CPU libraries and their tests can be built without CUDA or model weights:
+Host-only C++ libraries and tests (no CUDA required):
 
 ```bash
 cmake -S . -B build/host -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -87,17 +74,15 @@ cmake --build build/host --parallel 4
 ctest --test-dir build/host --output-on-failure
 ```
 
-The tokenizer, grammar, and HTTP API tests skip when their reference tokenizer is
-absent. To run them, add `-DGEWELL_TOKENIZER_DIRECTORY=/path/to/serving-snapshot`
-using `tokenizer.json` for the reference fixtures.
-CPU mode builds libraries and tests; it does not build a CPU inference engine.
+Pass `-DGEWELL_TOKENIZER_DIRECTORY=/path/to/bundle` to include the tokenizer,
+grammar, and HTTP API tests (otherwise they skip).
 
-For CUDA tests, configure the main build with `-DBUILD_TESTING=ON`, build it,
-then run `ctest --test-dir build --output-on-failure` on the supported GPU.
-`-DGEWELL_BUILD_DIAGNOSTICS=ON` additionally builds `gewell_diagnostics` for
-fixed oracle captures and profiling; those commands need their own fixtures.
+For GPU tests, configure with `-DBUILD_TESTING=ON` and run
+`ctest --test-dir build --output-on-failure`. `-DGEWELL_BUILD_DIAGNOSTICS=ON`
+also builds `gewell_diagnostics`.
 
-The retained Python artifact tests use Python 3.10+ and NumPy:
+Python artifact and quantization tests (Python 3.10+, NumPy, pytest; PyTorch
+optional for G32/W8 tests):
 
 ```bash
 python3 -m venv .venv
@@ -105,7 +90,4 @@ python3 -m venv .venv
 .venv/bin/python -B -m pytest tests/test_*.py
 ```
 
-These Python tests exercise conversion, packing, corruption rejection, and
-structural compatibility with small fixtures. They do not load a full model on a GPU.
-The optional real-asset copy test skips unless `GEWELL_TEST_SERVING_SNAPSHOT`
-points to a local serving directory; set it to include that check.
+Set `GEWELL_TEST_SERVING_SNAPSHOT` to also run the real-asset copy test.

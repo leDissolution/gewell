@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Wire-format helpers for Gemma 4 31B BF16 weights.
 
-This module is deliberately dependency-free.  The production tools always use
-``expected_tensor_specs()``; accepting an explicit spec sequence in the lower
-level helpers exists only so the format can be tested without a 63 GiB model.
+This module is deliberately dependency-free. Callers supply tensor specs for
+the checkpoint's local/global block sequence. The lower-level helpers also
+accept small explicit spec tables for wire-format tests.
 """
 
 from __future__ import annotations
@@ -291,8 +291,8 @@ def load_json_object(path: Path, *, canonical: bool = False) -> dict[str, Any]:
     return value
 
 
-def _text_layer_specs(layer: int, first_id: int) -> list[TensorSpec]:
-    local = layer % 6 != 5
+def _text_layer_specs(layer: int, first_id: int, local: bool | None = None) -> list[TensorSpec]:
+    local = layer % 6 != 5 if local is None else local
     root = f"layers.{layer}"
     attention = f"{root}.self_attn"
     mlp = f"{root}.mlp"
@@ -484,8 +484,23 @@ def all_tensor_specs() -> tuple[TensorSpec, ...]:
     return tuple(specs)
 
 
-def expected_tensor_specs() -> tuple[TensorSpec, ...]:
-    return all_tensor_specs()[:TEXT_TENSOR_COUNT]
+def expected_tensor_specs(layer_types: Sequence[str] | None = None) -> tuple[TensorSpec, ...]:
+    if layer_types is None:
+        layer_types = ["full_attention" if i % 6 == 5 else "sliding_attention" for i in range(60)]
+    _require(bool(layer_types), "dense Gemma layout is empty")
+    specs = [TensorSpec(0, -1, Role.EMBED_TOKENS, "embed_tokens.weight",
+                        TEXT_PREFIX + "embed_tokens.weight", (262144, 5376))]
+    for layer, kind in enumerate(layer_types):
+        _require(kind in ("sliding_attention", "full_attention"), f"unsupported layer type: {kind}")
+        specs.extend(_text_layer_specs(layer, len(specs), kind == "sliding_attention"))
+    specs.append(TensorSpec(len(specs), -1, Role.FINAL_NORM, "norm.weight",
+                            TEXT_PREFIX + "norm.weight", (5376,)))
+    _require(lm_head_logical_id(len(specs)) + 1 < 65536, "dense Gemma layout exceeds tensor ID capacity")
+    return tuple(specs)
+
+
+def lm_head_logical_id(tensor_count: int) -> int:
+    return tensor_count + VISION_TENSOR_COUNT + ASSISTANT_TENSOR_COUNT
 
 
 def vision_tensor_specs() -> tuple[TensorSpec, ...]:
@@ -496,7 +511,7 @@ def validate_specs(specs: Sequence[TensorSpec]) -> None:
     _require(bool(specs), "tensor spec table is empty")
     for expected_id, spec in enumerate(specs):
         _require(spec.physical_id == expected_id, f"tensor spec id {spec.physical_id} is out of order")
-        _require(-1 <= spec.layer < 60, f"tensor {expected_id} has invalid layer")
+        _require(-1 <= spec.layer <= 32767, f"tensor {expected_id} has invalid layer")
         _require(1 <= len(spec.shape) <= 3, f"tensor {expected_id} has unsupported rank")
         for dimension in spec.shape:
             _require(
@@ -594,7 +609,7 @@ def _pack_header(
         logical_bytes,
         payload_bytes,
         file_bytes,
-        LM_HEAD_LOGICAL_ID,
+        lm_head_logical_id(tensor_count),
         EMBED_PHYSICAL_ID,
         b"\0" * 32,
         b"\0" * 40,
@@ -826,7 +841,7 @@ def _validate_header_fields(
         "target": (fields[10], TARGET_SM120A),
         "entries offset": (fields[11], HEADER_BYTES),
         "data offset": (fields[12], expected_data_offset),
-        "lm_head logical id": (fields[16], LM_HEAD_LOGICAL_ID),
+        "lm_head logical id": (fields[16], lm_head_logical_id(tensor_count)),
         "lm_head target id": (fields[17], EMBED_PHYSICAL_ID),
     }
     if expected_config_sha256 is not None:

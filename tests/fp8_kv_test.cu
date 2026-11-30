@@ -955,7 +955,7 @@ void accepted_commits(bool paged) {
   offsets.upload(pages);
   std::vector<BF16> hs(staging.bytes / 2, bf(NAN));
   std::vector<unsigned char> expected_l(local.bytes, 0xa5), expected_g(global.bytes, 0xa5);
-  t::Caches caches{};
+  t::Caches caches(60);
   std::size_t stage = 0;
   unsigned local_layer = 0;
   for (unsigned layer = 0; layer < 60; ++layer) {

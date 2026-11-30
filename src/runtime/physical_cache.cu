@@ -73,6 +73,7 @@ void PhysicalCache::copy_local_to_snapshot(const kv_cache::ExecutionInfo& source
                             std::uint32_t local_tokens,
                             const kv_cache::Allocation& destination,
                             runtime::CompletionContext completion) {
+  if (!geometry_.local_layers()) return;
   const auto stream = static_cast<cudaStream_t>(completion.value);
   // Each layer/kind snapshot packs [head][chronological token][dimension].
   // The live cache instead has a full circular token window within each head.
@@ -215,8 +216,8 @@ kv_cache::DeviceView PhysicalCache::layer(kv_cache::ExecutionId execution,
     fail("persistent KV cache view", "layer is outside the model");
   }
   const kv_cache::ExecutionInfo& info = ledger_.execution(execution);
-  if ((layer_index % 6 == 5)) {
-    const std::size_t slot = layer_index / 6;
+  if (geometry_.is_global(layer_index)) {
+    const std::size_t slot = geometry_.slot(layer_index);
     const std::size_t layer_elements = global_layer_elements();
     return {
         nullptr,
@@ -231,7 +232,7 @@ kv_cache::DeviceView PhysicalCache::layer(kv_cache::ExecutionId execution,
         config_.global_format,
     };
   }
-  const std::size_t slot = layer_index - layer_index / 6;
+  const std::size_t slot = geometry_.slot(layer_index);
   const std::size_t layer_bytes = local_layer_bytes();
   auto* const layer_base = static_cast<std::uint8_t*>(pool_.data()) +
                            info.local_ring.offset + slot * layer_bytes;
@@ -248,6 +249,7 @@ void PhysicalCache::restore_local(const kv_cache::ExecutionInfo& destination,
                    const kv_cache::Allocation& snapshot,
                    std::uint32_t local_start, std::uint32_t local_tokens,
                    runtime::CompletionContext completion) {
+  if (!geometry_.local_layers()) return;
   const auto stream = static_cast<cudaStream_t>(completion.value);
   if (local_tokens == 0) {
     return;
@@ -287,6 +289,7 @@ void PhysicalCache::restore_local(const kv_cache::ExecutionInfo& destination,
 void PhysicalCache::fork_local(const kv_cache::ExecutionInfo& from,
                                const kv_cache::ExecutionInfo& to,
                                runtime::CompletionContext completion) {
+  if (!geometry_.local_layers()) return;
   const auto stream = static_cast<cudaStream_t>(completion.value);
   const auto rows = std::min(from.processed_tokens, config_.local_window_tokens);
   const auto start = from.processed_tokens - rows;

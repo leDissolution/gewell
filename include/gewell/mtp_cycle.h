@@ -49,7 +49,9 @@ class Cycle final {
         nvfp4::ActivationPolicy activation_policy = nvfp4::ActivationPolicy::always,
         const fp8::Weights* fp8_weights = nullptr,
         attention::Compute local_compute = attention::Compute::bf16,
-        attention::Compute global_compute = attention::Compute::bf16);
+        attention::Compute global_compute = attention::Compute::bf16,
+        const std::array<const float*, 48>* assistant_scales = nullptr,
+        const gemma4_31b::Layout& layout = gemma4_31b::standard_layout());
   ~Cycle();
   Cycle(const Cycle&) = delete;
   Cycle& operator=(const Cycle&) = delete;
@@ -113,6 +115,9 @@ class BatchTarget {
  public:
   virtual ~BatchTarget() = default;
   virtual mtp_assistant::Model model() const = 0;
+  virtual std::uint32_t layer_count() const = 0;
+  virtual std::uint32_t assistant_local_layer() const = 0;
+  virtual std::uint32_t assistant_global_layer() const = 0;
   virtual mtp_assistant::Weights assistant_weights() const = 0;
   virtual std::size_t staging_bytes(std::uint32_t rows) const = 0;
   virtual std::size_t scratch_bytes() const = 0;
@@ -128,7 +133,9 @@ std::unique_ptr<BatchTarget> make_31b_batch_target(
     std::uint32_t capacity_rows, std::uint32_t context_capacity,
     const nvfp4::Weights* native_weights, nvfp4::ActivationPolicy activation_policy,
     const fp8::Weights* fp8_weights, attention::Compute local_compute,
-    attention::Compute global_compute);
+    attention::Compute global_compute,
+    const std::array<const float*, 48>* assistant_scales = nullptr,
+    const gemma4_31b::Layout& layout = gemma4_31b::standard_layout());
 
 struct DeviceProbes {
   std::vector<std::uint32_t> layers;

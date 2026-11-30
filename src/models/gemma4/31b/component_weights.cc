@@ -56,4 +56,44 @@ std::vector<component::TensorSpec> component_specs(Component kind) {
   }
   return result;
 }
+
+std::vector<component::TensorSpec> assistant_w8_specs() {
+  std::vector<component::TensorSpec> result;
+  std::vector<component::TensorSpec> scales;
+  for (std::size_t id = kAssistantEmbeddingPhysicalId;
+       id < kAssistantEmbeddingPhysicalId + kAssistantPhysicalTensorCount; ++id) {
+    const auto& shape = kPhysicalTensors[id].shape;
+    std::vector<std::uint32_t> dims(shape.dimensions.begin(), shape.dimensions.begin() + shape.rank);
+    const std::string name = component_tensor_name(id);
+    // All 2D linear weights except pre_projection are H256-rotated INT8 with per-row FP32 scales.
+    const bool is_w8 = (shape.rank == 2) && (id != kAssistantPreProjectionPhysicalId);
+    result.push_back({id, name, dims, is_w8 ? component::DType::i8 : component::DType::bf16});
+    if (is_w8) {
+      scales.push_back({id, name + "_scale", {dims[0]}, component::DType::f32});
+    }
+  }
+  result.insert(result.end(), scales.begin(), scales.end());
+  return result;
+}
+
+std::vector<component::TensorSpec> vision_w8_specs() {
+  std::vector<component::TensorSpec> result;
+  std::vector<component::TensorSpec> scales;
+  for (std::size_t id = kVisionPatchProjectionPhysicalId;
+       id < kVisionPatchProjectionPhysicalId + kVisionPhysicalTensorCount; ++id) {
+    const auto& shape = kPhysicalTensors[id].shape;
+    std::vector<std::uint32_t> dims(shape.dimensions.begin(), shape.dimensions.begin() + shape.rank);
+    const std::string name = component_tensor_name(id);
+    // All 2D linear weights except patch_embedder.input_proj are rotated INT8 with per-row FP32 scales.
+    // down_proj (K=4304) is zero-padded to K=4352 (17*256) for H256 rotation and INT8 Tensor Core GEMM.
+    const bool is_w8 = (shape.rank == 2) && (id != kVisionPatchProjectionPhysicalId);
+    if (is_w8 && dims[1] == kVisionMlpSize) dims[1] = kVisionMlpPaddedSize;
+    result.push_back({id, name, dims, is_w8 ? component::DType::i8 : component::DType::bf16});
+    if (is_w8) {
+      scales.push_back({id, name + "_scale", {dims[0]}, component::DType::f32});
+    }
+  }
+  result.insert(result.end(), scales.begin(), scales.end());
+  return result;
+}
 }  // namespace gewell::gemma4_31b

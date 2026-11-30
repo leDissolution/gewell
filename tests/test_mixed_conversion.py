@@ -82,7 +82,7 @@ class MixedConversionTests(unittest.TestCase):
                                for spec in specs[1:])
                 selected = native.parse_mask(mask, specs)
                 scales = {spec.name: .125 for spec in specs[1:]}
-                with patch.object(bf16, "expected_tensor_specs", return_value=specs), \
+                with patch.object(converter, "source_specs", return_value=specs), \
                      patch.object(converter, "read_serving_assets", return_value={}), \
                      patch.object(converter, "publish_serving_assets", return_value={}), \
                      redirect_stdout(io.StringIO()):

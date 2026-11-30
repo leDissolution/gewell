@@ -24,12 +24,12 @@ from tools.serving_assets import (
 from tools.bf16_artifact import (
     ALIGNMENT,
     CHUNK_BYTES,
-    LM_HEAD_LOGICAL_ID,
+    lm_head_logical_id,
     ArtifactError,
     TensorSpec,
     VerifiedArtifact,
     align_up,
-    expected_tensor_specs,
+
     load_json_object,
     read_safetensors_header,
     safe_basename,
@@ -176,7 +176,7 @@ def validate_manifest_data(
     _require(
         alias
         == {
-            "logical_id": LM_HEAD_LOGICAL_ID,
+            "logical_id": lm_head_logical_id(len(specs)),
             "name": "lm_head.weight",
             "target": "embed_tokens.weight",
             "target_physical_id": 0,
@@ -316,7 +316,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         _require(not args.artifact.is_symlink(), f"refusing artifact symlink: {args.artifact}")
         model = load_model(args.snapshot)
-        specs = expected_tensor_specs()
+        from tools.dense_layout import snapshot_specs
+        specs = snapshot_specs(args.snapshot)
         verified = verify_artifact_file(
             args.artifact,
             specs,

@@ -1,56 +1,48 @@
 # Offline generation
 
-Use HTTP for text/chat tokenization and ordinary image input. These commands
-accept prepared token or tensor files for batch jobs and integrations that own
-prompt preparation.
+Use HTTP for chat rendering and PNG/JPEG images. The offline commands below take
+pre-tokenized `.u32` files (and prepared image tensors) for batch jobs or custom
+pipelines.
 
-## Token files
+## Single token file (`generate`)
 
-`PROMPT.u32` is a nonempty stream of little-endian uint32 token IDs in
-`0..262143`. Output token files use the same encoding and exclude the prompt.
-The processed horizon must satisfy `prompt_tokens + new_tokens - 1 <= 262144`
-and fit the selected memory configuration.
+`PROMPT.u32` is a nonempty stream of little-endian `uint32` token IDs in
+`0..262143`. Output files use the same format and exclude the prompt. Total
+processed tokens must satisfy `prompt_tokens + new_tokens - 1 <= 262144`.
 
 ```bash
 build/gewell generate ARTIFACT PROMPT.u32 128 OUTPUT.u32
 ```
 
-`generate` defaults to greedy sampling and does not stop at EOS. It writes
-exactly the requested count. Output paths must be new. Optional `LOGITS.bf16`
-contains post-softcap rows shaped `[new_tokens, 262144]`, occupying 524,288
-bytes per output decision.
+`generate` defaults to greedy decoding, ignores EOS, and writes exactly
+`NEW_TOKENS` IDs. Output paths must not exist. Optional `LOGITS.bf16` writes
+post-softcap `[new_tokens, 262144]` BF16 rows (512 KiB/token).
 
-## TSV batches
+## TSV batches (`generate-batch`)
 
 ```bash
 build/gewell generate-batch ARTIFACT requests.tsv 4 8192 output-directory
 ```
 
-Each line contains nine tab-separated fields, without a header:
+Each tab-separated line has 9 fields (no header):
 
 ```text
-id  prompt_file  max_new_tokens  temperature  top_p  top_k  seed  honor_eos  capture_logits
+id	prompt_file	max_new_tokens	temperature	top_p	top_k	seed	honor_eos	capture_logits
 ```
 
-The spaces above show columns; the actual file uses tabs. IDs are unique,
-at most 128 characters, and match `[A-Za-z0-9_-][A-Za-z0-9_.-]*`. Relative
-prompt paths resolve against the TSV directory. `honor_eos` and
-`capture_logits` are `0` or `1`; enabled EOS stopping includes the selected
-stop token in the output file. Sampling values follow the [CLI rules](cli.md).
+IDs must be unique, ≤128 chars, matching `[A-Za-z0-9_-][A-Za-z0-9_.-]*`. Relative
+prompt paths resolve against the TSV directory. `honor_eos` and `capture_logits`
+are `0` or `1`; when EOS stopping is enabled, the stop token is included in the
+output. The output directory must not exist.
 
-The output directory must not exist. Successful requests create their token
-files and optional logits; the run records per-request accounting and a summary.
-Batch capacity limits active work, and finished requests are replaced from the
-queue while the model remains resident.
-
-## Resident JSONL jobs
+## Resident JSONL jobs (`run-jobs`)
 
 ```bash
 build/gewell run-jobs ARTIFACT 4 8192 --kv-cache-cpu-mib 1024
 ```
 
-Each input line is one JSON object. IDs must be nonempty, at most 256 UTF-8
-bytes, and distinct while active. Paths are local to the server process.
+Reads one JSON object per line on stdin (IDs nonempty, ≤256 UTF-8 bytes, unique
+while active):
 
 ```json
 {"op":"generate","id":"sample-1","prompt_path":"/tmp/prompt.u32","max_tokens":32,"temperature":0.8,"top_p":0.95,"seed":73,"honor_eos":true,"outputs":{"tokens":"/tmp/sample-1.u32"}}
@@ -60,32 +52,32 @@ bytes, and distinct while active. Paths are local to the server process.
 {"op":"cancel","id":"sample-1"}
 ```
 
-`honor_eos` defaults to true; false emits exactly `max_tokens`. Temperature
-defaults to zero, top-p to one, and top-k to zero. Output paths must be new.
-`outputs.logits` optionally names a BF16 logit file. `cache` accepts the same
-retention controls described in the [cache guide](cache.md).
+Defaults: `honor_eos: true`, `temperature: 0`, `top_p: 1`, `top_k: 0`. Output
+paths must not exist; `outputs.logits` optionally writes BF16 logits. `cache`
+uses the same fields as the [cache API](cache.md).
 
-Stdout emits `offline_ready`, `offline_tokens`, and a terminal `offline_result`,
-`offline_cancelled`, or `offline_error` event for each generation. Diagnostics
-go to stderr. Completed output files precede success events; failed or
-cancelled requests remove partial regular outputs. EOF drains accepted work;
-SIGINT/SIGTERM cancels pending work and cleans up.
+Stdout emits `offline_ready`, `offline_tokens`, and terminal `offline_result`,
+`offline_cancelled`, or `offline_error` events; diagnostics go to stderr. Failed
+or cancelled jobs clean up partial outputs. EOF drains active work;
+`SIGINT`/`SIGTERM` cancels pending work and exits cleanly.
 
 ## Prepared images
 
-Start `run-jobs` with `--vision VISION.safetensors` to allow generation and
-prefill requests to include `prepared_images`:
+Start `run-jobs` with `--vision VISION.safetensors` to pass `prepared_images` on
+`generate` or `prefill` jobs:
 
 ```json
 {"prepared_images":[{"pixel_values":"/tmp/image.pixels.f32","position_ids":"/tmp/image.positions.i32","max_soft_tokens":280}]}
 ```
 
-Each image budget is 70, 140, 280, 560, or 1120 soft tokens. Tensor files must
-match the selected budget, and every image must match an image-placeholder
-span in the prompt. List images in prompt order. Image spans stay complete
-during prefill, while surrounding text is chunked normally.
+Budgets are `70`, `140`, `280`, `560`, or `1120` soft tokens, listed in prompt
+order matching each image placeholder span.
 
-`gewell --vision VISION.safetensors caption ARTIFACT PROMPT.u32 PIXELS.f32 POSITIONS.i32 MAX_NEW_TOKENS OUTPUT.u32
-[LOGITS.bf16]` is the single-image variant. It stops on EOS and includes the
-stop token in the output. Preparing these tensors requires the model's
-image processing contract; HTTP accepts PNG/JPEG directly.
+For a single image:
+
+```bash
+build/gewell --vision VISION.safetensors caption \
+  ARTIFACT PROMPT.u32 PIXELS.f32 POSITIONS.i32 MAX_NEW_TOKENS OUTPUT.u32 [LOGITS.bf16]
+```
+
+`caption` stops on EOS and includes the stop token in the output.

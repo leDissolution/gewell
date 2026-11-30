@@ -1551,7 +1551,7 @@ class PairEngine {
         mlp_to_hidden_(kTokens, model::kMlpSize, model::kHiddenSize),
         lm_head_(1, model::kHiddenSize, model::kVocabSize) {
     for (std::size_t layer = 0; layer < model::kLayerCount; ++layer) {
-      const LayerWeightIds& ids = kWeightIds[layer];
+      const LayerWeightIds& ids = model::standard_layout().weights()[layer];
       layers_[layer] = {
           weights.pointer(ids.input_norm),
           weights.pointer(ids.q_proj),
@@ -1817,7 +1817,7 @@ class CachedPairEngine {
         mlp_to_hidden_(1, model::kMlpSize, model::kHiddenSize),
         lm_head_(1, model::kHiddenSize, model::kVocabSize) {
     for (std::size_t layer = 0; layer < model::kLayerCount; ++layer) {
-      const LayerWeightIds& ids = kWeightIds[layer];
+      const LayerWeightIds& ids = model::standard_layout().weights()[layer];
       layers_[layer] = {
           weights.pointer(ids.input_norm),
           weights.pointer(ids.q_proj),
@@ -2176,7 +2176,7 @@ class ShortDecodeEngine {
         mlp_to_hidden_(1, model::kMlpSize, model::kHiddenSize),
         lm_head_(1, model::kHiddenSize, model::kVocabSize) {
     for (std::size_t layer = 0; layer < model::kLayerCount; ++layer) {
-      const LayerWeightIds& ids = kWeightIds[layer];
+      const LayerWeightIds& ids = model::standard_layout().weights()[layer];
       layers_[layer] = {
           weights.pointer(ids.input_norm),
           weights.pointer(ids.q_proj),
@@ -2481,7 +2481,7 @@ class BoundaryEngine {
         mlp_to_hidden_(1, model::kMlpSize, model::kHiddenSize),
         lm_head_(1, model::kHiddenSize, model::kVocabSize) {
     for (std::size_t layer = 0; layer < model::kLayerCount; ++layer) {
-      const LayerWeightIds& ids = kWeightIds[layer];
+      const LayerWeightIds& ids = model::standard_layout().weights()[layer];
       layers_[layer] = {
           weights.pointer(ids.input_norm),
           weights.pointer(ids.q_proj),
@@ -2803,7 +2803,7 @@ class HybridBoundaryEngine {
         decode_mlp_to_hidden_(1, model::kMlpSize, model::kHiddenSize),
         lm_head_(1, model::kHiddenSize, model::kVocabSize) {
     for (std::size_t layer = 0; layer < model::kLayerCount; ++layer) {
-      const LayerWeightIds& ids = kWeightIds[layer];
+      const LayerWeightIds& ids = model::standard_layout().weights()[layer];
       layers_[layer] = {
           weights.pointer(ids.input_norm),
           weights.pointer(ids.q_proj),
@@ -3486,7 +3486,7 @@ class GraphDecodeEngine {
         decode_mlp_to_hidden_(1, model::kMlpSize, model::kHiddenSize),
         lm_head_(1, model::kHiddenSize, model::kVocabSize) {
     for (std::size_t layer = 0; layer < model::kLayerCount; ++layer) {
-      const LayerWeightIds& ids = kWeightIds[layer];
+      const LayerWeightIds& ids = model::standard_layout().weights()[layer];
       layers_[layer] = {
           weights.pointer(ids.input_norm),
           weights.pointer(ids.q_proj),
@@ -4173,6 +4173,7 @@ int run(const std::string& artifact_path, const std::string& capture_directory) 
   console::field("artifact", artifact_path);
   console::field("verification", "disabled (header+table only)");
   artifact::ArtifactFile file = artifact::ArtifactFile::Open(artifact_path);
+  if (!file.layout().standard()) fail("fixed oracle", "requires standard 60-layer layout");
   console::field("payload_sha256", artifact::digest_hex(file.header().payload_sha256));
 
   validate_cuda_device();
@@ -4263,6 +4264,7 @@ int run_cached(const std::string& artifact_path,
   console::field("artifact", artifact_path);
   console::field("verification", "disabled (header+table only)");
   artifact::ArtifactFile file = artifact::ArtifactFile::Open(artifact_path);
+  if (!file.layout().standard()) fail("fixed oracle", "requires standard 60-layer layout");
   console::field("payload_sha256", artifact::digest_hex(file.header().payload_sha256));
 
   validate_cuda_device();
@@ -4365,6 +4367,7 @@ int run_short_decode(const std::string& artifact_path,
   console::field("verification", "disabled (header+table only)");
 
   artifact::ArtifactFile file = artifact::ArtifactFile::Open(artifact_path);
+  if (!file.layout().standard()) fail("fixed oracle", "requires standard 60-layer layout");
   console::field("payload_sha256", artifact::digest_hex(file.header().payload_sha256));
 
   validate_cuda_device();
@@ -4475,6 +4478,7 @@ int run_local_boundary(const std::string& artifact_path,
   console::field("verification", "disabled (header+table only)");
 
   artifact::ArtifactFile file = artifact::ArtifactFile::Open(artifact_path);
+  if (!file.layout().standard()) fail("fixed oracle", "requires standard 60-layer layout");
   console::field("payload_sha256", artifact::digest_hex(file.header().payload_sha256));
 
   validate_cuda_device();
@@ -4601,6 +4605,7 @@ int run_local_boundary_prefill(const std::string& artifact_path,
   console::field("verification", "disabled (header+table only)");
 
   artifact::ArtifactFile file = artifact::ArtifactFile::Open(artifact_path);
+  if (!file.layout().standard()) fail("fixed oracle", "requires standard 60-layer layout");
   console::field("payload_sha256", artifact::digest_hex(file.header().payload_sha256));
 
   validate_cuda_device();
@@ -4752,6 +4757,7 @@ int run_graph_decode(const std::string& artifact_path,
   console::field("verification", "disabled (header+table only)");
 
   artifact::ArtifactFile file = artifact::ArtifactFile::Open(artifact_path);
+  if (!file.layout().standard()) fail("fixed oracle", "requires standard 60-layer layout");
   console::field("payload_sha256", artifact::digest_hex(file.header().payload_sha256));
 
   validate_cuda_device();
@@ -4957,6 +4963,7 @@ int run_profile_decode(const std::string& artifact_path) {
   console::field("verification", "disabled (header+table only)");
 
   artifact::ArtifactFile file = artifact::ArtifactFile::Open(artifact_path);
+  if (!file.layout().standard()) fail("fixed oracle", "requires standard 60-layer layout");
   console::field("payload_sha256", artifact::digest_hex(file.header().payload_sha256));
 
   validate_cuda_device();

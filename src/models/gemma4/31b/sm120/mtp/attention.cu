@@ -144,13 +144,19 @@ __device__ __forceinline__ uint4 load_compact_shared_eight(
 // A complete 32-key tile stays inside one 256-token page. One bulk copy stages
 // the packed bytes (including their scales) while the previous tile's tensor
 // work runs. Tails, staged rows and unaligned views retain the direct reader.
+// The copy targets shared::cta: a shared::cluster destination makes the driver
+// reserve about 3.7 GiB of device memory on first launch, even without clusters.
 __device__ __forceinline__ void init_compact_barrier(std::uint64_t* barrier) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   if (threadIdx.x == 0) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;"
         : : "r"(static_cast<unsigned>(__cvta_generic_to_shared(barrier))) : "memory");
     asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
   }
   __syncthreads();
+#else
+  (void)barrier;
+#endif
 }
 
 // Every caller has passed a block barrier since its last read of destination.
@@ -158,6 +164,7 @@ template <bool Paged>
 __device__ __forceinline__ bool stage_compact_tile(
     BF16* destination, std::uint64_t* barrier, const Cache& cache,
     unsigned head, unsigned begin, unsigned base) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   if (cache.format != kv_cache::Format::fp8 || begin + kKeysPerTile > base)
     return false;
   const auto* source = compact_record<Paged>(cache, head, begin);
@@ -167,7 +174,7 @@ __device__ __forceinline__ bool stage_compact_tile(
     asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
         : : "r"(mbarrier), "r"(kCompactTileBytes) : "memory");
-    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes"
+    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes"
         " [%0], [%1], %2, [%3];"
         : : "r"(static_cast<unsigned>(__cvta_generic_to_shared(destination))),
             "l"(__cvta_generic_to_global(source)), "r"(kCompactTileBytes),
@@ -175,9 +182,19 @@ __device__ __forceinline__ bool stage_compact_tile(
         : "memory");
   }
   return true;
+#else
+  (void)destination;
+  (void)barrier;
+  (void)cache;
+  (void)head;
+  (void)begin;
+  (void)base;
+  return false;
+#endif
 }
 
 __device__ __forceinline__ void wait_compact_tile(std::uint64_t* barrier, unsigned& phase) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   const auto mbarrier = static_cast<unsigned>(__cvta_generic_to_shared(barrier));
   unsigned done;
   do {
@@ -189,6 +206,10 @@ __device__ __forceinline__ void wait_compact_tile(std::uint64_t* barrier, unsign
         : "=r"(done) : "r"(mbarrier), "r"(phase) : "memory");
   } while (!done);
   phase ^= 1;
+#else
+  (void)barrier;
+  (void)phase;
+#endif
 }
 
 template <bool Global, bool Paged, bool Frozen = false, bool Buffered = false, unsigned Heads = kHeads>

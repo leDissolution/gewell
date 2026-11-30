@@ -14,13 +14,17 @@ namespace gewell::vision_executor {
 
 using BFloat16 = __nv_bfloat16;
 
+enum class WeightFormat : std::uint8_t { bf16, w8_h128 };
+
 // Separate component order, with each tensor padded to a 4 KiB boundary.
-std::size_t vision_weight_slice_bytes(vision_engine::Model model);
+std::size_t vision_weight_slice_bytes(vision_engine::Model model,
+                                      WeightFormat format = WeightFormat::bf16);
 
 struct VisionWeightSlice {
   // base must be 256-byte aligned.
   const BFloat16* base{};
   std::size_t bytes{};
+  WeightFormat format{WeightFormat::bf16};
 };
 
 enum class CaptureDType : std::uint8_t {

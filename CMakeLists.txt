@@ -1,13 +1,13 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(gewell VERSION 0.2.0 LANGUAGES CXX)
+project(gewell VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(CTest)
-option(GEWELL_ENABLE_CUDA "Build the SM120 runtime and GPU tests" ON)
+option(GEWELL_ENABLE_CUDA "Build the CUDA (SM86/SM120) runtime and GPU tests" ON)
 option(GEWELL_BUILD_DIAGNOSTICS "Build fixed oracle and profiling runners" ON)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 find_package(Threads REQUIRED)
@@ -169,7 +169,7 @@ if(BUILD_TESTING)
     target_link_libraries(gewell_${suite}_test PRIVATE gewell_runtime)
     add_test(NAME gewell_${suite}_test COMMAND gewell_${suite}_test)
   endforeach()
-  foreach(suite IN ITEMS artifact kv_cache prefix_index pending_prefix model_contract metrics stop_matcher vision_engine_contract)
+  foreach(suite IN ITEMS artifact dense_layout kv_cache prefix_index pending_prefix model_contract metrics stop_matcher vision_engine_contract)
     add_executable(gewell_${suite}_test tests/${suite}_test.cc)
     target_link_libraries(gewell_${suite}_test PRIVATE gewell_artifact gewell_cache gewell_http)
     add_test(NAME gewell_${suite}_test COMMAND gewell_${suite}_test)
@@ -242,6 +242,17 @@ function(gewell_cuda_target target)
     CUDA_ARCHITECTURES "120a-real" CUDA_RUNTIME_LIBRARY Shared CUDA_SEPARABLE_COMPILATION OFF)
 endfunction()
 
+function(gewell_cuda_dual_arch_target target)
+  target_include_directories(${target} PRIVATE include src)
+  target_compile_features(${target} PRIVATE cxx_std_17 cuda_std_17)
+  target_compile_definitions(${target} PRIVATE GEWELL_CUDA_ARCHITECTURE="86-real,120a-real")
+  target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+  set_target_properties(${target} PROPERTIES
+    CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO
+    CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES CUDA_EXTENSIONS NO
+    CUDA_ARCHITECTURES "86-real;120a-real" CUDA_RUNTIME_LIBRARY Shared CUDA_SEPARABLE_COMPILATION OFF)
+endfunction()
+
 add_library(gewell_embeddinggemma2_sm120 STATIC src/models/embeddinggemma2/sm120/encoder.cu
   src/models/embeddinggemma2/sm120/attention.cu)
 gewell_cuda_target(gewell_embeddinggemma2_sm120)
@@ -262,11 +273,11 @@ if(GEWELL_BUILD_DIAGNOSTICS)
 endif()
 
 add_library(gewell_cuda_sampling STATIC src/runtime/sampling.cu)
-gewell_cuda_target(gewell_cuda_sampling)
+gewell_cuda_dual_arch_target(gewell_cuda_sampling)
 target_link_libraries(gewell_cuda_sampling PUBLIC CUDA::cudart)
 
 add_library(gewell_cuda_cache STATIC src/runtime/physical_cache.cu)
-gewell_cuda_target(gewell_cuda_cache)
+gewell_cuda_dual_arch_target(gewell_cuda_cache)
 target_link_libraries(gewell_cuda_cache PUBLIC gewell_cache CUDA::cudart)
 
 add_library(gewell_cuda_quantized_linear STATIC src/nvfp4_linear.cu src/fp8_linear.cu)
@@ -329,10 +340,15 @@ gewell_cuda_target(gewell_gemma4_26b_moe)
 target_link_libraries(gewell_gemma4_26b_moe PRIVATE gewell_gemma4_26b_a4b_sm120)
 
 
-# Test bodies and fixed-fixture runners are excluded from this library.
-add_library(gewell_gemma4_31b_sm120 STATIC
-  src/models/gemma4/31b/sm120/runtime_backend.cu
-  src/models/gemma4/31b/sm120/kernels/linear.cu
+# SM120 FP8 prefill attention helper used by prefill_tensor_attention.cu.
+add_library(gewell_gemma4_31b_fp8_attention STATIC
+  src/models/gemma4/31b/sm120/kernels/prefill_fp8_attention.cu
+)
+gewell_cuda_target(gewell_gemma4_31b_fp8_attention)
+target_link_libraries(gewell_gemma4_31b_fp8_attention PUBLIC CUDA::cudart CUDA::cublasLt)
+
+# Shared 31B BF16/attention/prefill kernels compiled for both SM86 and SM120a.
+add_library(gewell_gemma4_31b_kernels STATIC
   src/models/gemma4/31b/sm120/kernels/embedding.cu
   src/models/gemma4/31b/sm120/kernels/norm.cu
   src/models/gemma4/31b/sm120/kernels/rope.cu
@@ -344,22 +360,74 @@ add_library(gewell_gemma4_31b_sm120 STATIC
   src/models/gemma4/31b/sm120/kernels/prefill_kv_write.cu
   src/models/gemma4/31b/sm120/kernels/prefill_attention.cu
   src/models/gemma4/31b/sm120/kernels/prefill_tensor_attention.cu
-  src/models/gemma4/31b/sm120/kernels/prefill_fp8_attention.cu
-  src/models/gemma4/31b/sm120/mtp/assistant.cu
-  src/models/gemma4/31b/sm120/mtp/attention.cu
-  src/models/gemma4/31b/sm120/mtp/target.cu
-  src/models/gemma4/31b/sm120/mtp/cycle.cu
-  src/models/gemma4/31b/sm120/mtp/head.cu
-  src/replay_metrics.cu
+)
+gewell_cuda_dual_arch_target(gewell_gemma4_31b_kernels)
+target_link_libraries(gewell_gemma4_31b_kernels PUBLIC gewell_gemma4_31b_fp8_attention CUDA::cudart CUDA::cublas)
+
+# Shared 31B vision tower compiled for both SM86 and SM120a.
+add_library(gewell_gemma4_31b_vision STATIC
   src/models/gemma4/31b/sm120/vision/executor.cu
   src/models/gemma4/31b/sm120/vision/attention.cu
   src/models/gemma4/31b/sm120/vision/primitives.cu
   src/models/gemma4/31b/sm120/vision/prepared_image.cu
+)
+gewell_cuda_dual_arch_target(gewell_gemma4_31b_vision)
+target_link_libraries(gewell_gemma4_31b_vision PUBLIC
+  gewell_artifact gewell_gemma4_26b_artifact gewell_gemma4_31b_kernels
+  gewell_gemma4_31b_g32_projection
+  gewell_vision_contract gewell_console
+  CUDA::cudart CUDA::cublas CUDA::cublasLt)
+
+# Shared SM86/SM120 G32/W8 projection kernels.
+add_library(gewell_gemma4_31b_g32_projection STATIC
+  src/models/gemma4/31b/g32/projection.cu
+)
+gewell_cuda_dual_arch_target(gewell_gemma4_31b_g32_projection)
+set_property(SOURCE src/models/gemma4/31b/g32/projection.cu APPEND PROPERTY
+  COMPILE_OPTIONS --fmad=false)
+target_link_libraries(gewell_gemma4_31b_g32_projection PUBLIC CUDA::cudart)
+
+# Shared 31B MTP assistant, attention, commit, cycle, and depth head compiled for both SM86 and SM120a.
+add_library(gewell_gemma4_31b_mtp STATIC
+  src/models/gemma4/31b/sm120/mtp/assistant.cu
+  src/models/gemma4/31b/sm120/mtp/attention.cu
+  src/models/gemma4/31b/sm120/mtp/commit.cu
+  src/models/gemma4/31b/sm120/mtp/cycle.cu
+  src/models/gemma4/31b/sm120/mtp/head.cu
+)
+gewell_cuda_dual_arch_target(gewell_gemma4_31b_mtp)
+target_link_libraries(gewell_gemma4_31b_mtp PUBLIC
+  gewell_artifact gewell_gemma4_26b_artifact gewell_gemma4_31b_kernels
+  gewell_gemma4_31b_g32_projection
+  gewell_cuda_cache gewell_cuda_sampling gewell_runtime gewell_console
+  CUDA::cudart CUDA::cublas CUDA::cublasLt)
+
+# G32 u8 backend compiled for both SM86 (RTX 3090) and SM120a (Blackwell).
+add_library(gewell_gemma4_31b_g32 STATIC
+  src/models/gemma4/31b/g32/runtime_backend.cu
+)
+gewell_cuda_dual_arch_target(gewell_gemma4_31b_g32)
+target_link_libraries(gewell_gemma4_31b_g32 PUBLIC
+  gewell_artifact gewell_gemma4_31b_cache_config gewell_gemma4_31b_kernels
+  gewell_gemma4_31b_g32_projection
+  gewell_gemma4_31b_vision gewell_gemma4_31b_mtp
+  gewell_cuda_cache gewell_cuda_sampling gewell_runtime gewell_console
+  CUDA::cudart CUDA::cublas CUDA::cublasLt)
+
+# Test bodies and fixed-fixture runners are excluded from this library.
+add_library(gewell_gemma4_31b_sm120 STATIC
+  src/models/gemma4/31b/sm120/runtime_backend.cu
+  src/models/gemma4/31b/sm120/kernels/linear.cu
+  src/models/gemma4/31b/sm120/mtp/target.cu
+  src/models/gemma4/31b/sm120/mtp/cycle_sm120.cu
+  src/replay_metrics.cu
   src/weight_qdq.cu
 )
 gewell_cuda_target(gewell_gemma4_31b_sm120)
 target_link_libraries(gewell_gemma4_31b_sm120 PUBLIC
-  gewell_artifact gewell_gemma4_26b_artifact gewell_gemma4_31b_cache_config gewell_cuda_cache gewell_cuda_sampling gewell_runtime gewell_console gewell_cuda_quantized_linear gewell_vision_contract
+  gewell_artifact gewell_gemma4_26b_artifact gewell_gemma4_31b_cache_config gewell_gemma4_31b_kernels
+  gewell_gemma4_31b_vision gewell_gemma4_31b_mtp
+  gewell_cuda_cache gewell_cuda_sampling gewell_runtime gewell_console gewell_cuda_quantized_linear gewell_vision_contract
   CUDA::cudart CUDA::cublas CUDA::cublasLt)
 
 add_executable(gewell src/app/runner.cu src/app/main.cu)
@@ -367,8 +435,8 @@ target_sources(gewell PRIVATE src/app/offline_runner.cu src/app/model_selection.
 target_compile_definitions(gewell PRIVATE GEWELL_VERSION="${PROJECT_VERSION}")
 install(TARGETS gewell RUNTIME DESTINATION bin)
 target_link_libraries(gewell PRIVATE gewell_offline_io gewell_gemma4_26b_a4b_sm120)
-gewell_cuda_target(gewell)
-target_link_libraries(gewell PRIVATE gewell_gemma4_31b_sm120 gewell_http gewell_gemma4_image_processor gewell_embeddinggemma2_sm120)
+gewell_cuda_dual_arch_target(gewell)
+target_link_libraries(gewell PRIVATE gewell_gemma4_31b_g32 gewell_gemma4_31b_sm120 gewell_http gewell_gemma4_image_processor gewell_embeddinggemma2_sm120)
 
 if(GEWELL_BUILD_DIAGNOSTICS)
   add_executable(gewell_diagnostics
@@ -394,7 +462,7 @@ if(BUILD_TESTING)
     set_tests_properties(gewell_${suite}_test PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
   endforeach()
   target_sources(gewell_app_test PRIVATE src/app/model_selection.cc)
-  target_link_libraries(gewell_app_test PRIVATE gewell_http gewell_gemma4_image_processor gewell_gemma4_26b_a4b_sm120)
+  target_link_libraries(gewell_app_test PRIVATE gewell_http gewell_gemma4_image_processor gewell_gemma4_26b_a4b_sm120 gewell_gemma4_31b_g32)
   add_test(NAME gewell_weight_qdq_device_test COMMAND gewell_weight_qdq_test --device)
   set_tests_properties(gewell_weight_qdq_device_test PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
   add_executable(gewell_prefill_primitive_self_test tests/prefill_primitives_test.cu)

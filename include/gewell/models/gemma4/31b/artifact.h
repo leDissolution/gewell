@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gewell/models/gemma4/31b/model.h"
+#include "gewell/models/gemma4/31b/layout.h"
 #include "gewell/storage_type.h"
 
 #include <array>
@@ -14,6 +14,7 @@ namespace gewell::artifact {
 inline constexpr std::uint32_t kFormatVersion = 4;
 inline constexpr std::uint32_t kNvfp4FormatVersion = 2;
 inline constexpr std::uint32_t kMixedFormatVersion = 2;
+inline constexpr std::uint32_t kG32FormatVersion = 1;
 inline constexpr std::uint64_t kHeaderBytes = 4'096;
 inline constexpr std::uint64_t kEntryBytes = 72;
 inline constexpr std::uint64_t kEntriesOffset = kHeaderBytes;
@@ -41,6 +42,39 @@ using Digest = std::array<std::uint8_t, 32>;
          gemma4_31b::align_up(columns / 16, 4);
 }
 
+[[nodiscard]] constexpr std::uint64_t g32_u8_packed_bytes(
+    std::uint32_t rows, std::uint32_t columns) {
+  return static_cast<std::uint64_t>(rows) * columns / 2;
+}
+
+[[nodiscard]] constexpr std::uint64_t g32_u8_group_scale_bytes(
+    std::uint32_t rows, std::uint32_t columns) {
+  return static_cast<std::uint64_t>(rows) * (columns / 32);
+}
+
+[[nodiscard]] constexpr std::uint64_t g32_u8_row_scale_bytes(
+    std::uint32_t rows) {
+  return static_cast<std::uint64_t>(rows) * sizeof(float);
+}
+
+[[nodiscard]] constexpr std::uint64_t g32_u8_total_bytes(
+    std::uint32_t rows, std::uint32_t columns) {
+  return g32_u8_packed_bytes(rows, columns) +
+         g32_u8_group_scale_bytes(rows, columns) +
+         g32_u8_row_scale_bytes(rows);
+}
+
+[[nodiscard]] constexpr std::uint64_t int8_row_fp32_packed_bytes(
+    std::uint32_t rows, std::uint32_t columns) {
+  return static_cast<std::uint64_t>(rows) * columns;
+}
+
+[[nodiscard]] constexpr std::uint64_t int8_row_fp32_total_bytes(
+    std::uint32_t rows, std::uint32_t columns) {
+  return int8_row_fp32_packed_bytes(rows, columns) +
+         static_cast<std::uint64_t>(rows) * sizeof(float);
+}
+
 class Error : public std::runtime_error {
  public:
   using std::runtime_error::runtime_error;
@@ -49,6 +83,7 @@ class Error : public std::runtime_error {
 struct Header {
   bool native_nvfp4{};
   bool native_mixed{};
+  bool native_g32{};
   std::uint32_t format_version{};
   std::uint32_t physical_tensor_count{};
   std::uint32_t logical_tensor_count{};
@@ -101,11 +136,11 @@ class ArtifactFile {
 
   [[nodiscard]] const std::string& path() const { return path_; }
   [[nodiscard]] const Header& header() const { return header_; }
-  [[nodiscard]] const std::array<TensorEntry,
-                                 gemma4_31b::kTextPhysicalTensorCount>&
+  [[nodiscard]] const std::vector<TensorEntry>&
   entries() const {
     return entries_;
   }
+  [[nodiscard]] const gemma4_31b::Layout& layout() const { return layout_; }
   [[nodiscard]] const std::uint8_t* payload_data() const;
   [[nodiscard]] const std::uint8_t* tensor_data(std::size_t physical_id) const;
   [[nodiscard]] Verification VerifyFull() const;
@@ -121,7 +156,8 @@ class ArtifactFile {
   const std::uint8_t* mapping_{nullptr};
   std::size_t mapping_bytes_{};
   Header header_{};
-  std::array<TensorEntry, gemma4_31b::kTextPhysicalTensorCount> entries_{};
+  std::vector<TensorEntry> entries_;
+  gemma4_31b::Layout layout_{gemma4_31b::standard_layout()};
 };
 
 [[nodiscard]] std::string digest_hex(const Digest& digest);

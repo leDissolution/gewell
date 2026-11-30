@@ -56,9 +56,11 @@ class DeviceAllocation {
 
 bool validate_cuda_target(bool required) {
   constexpr std::string_view configured_arch = GEWELL_CUDA_ARCHITECTURE;
-  if (configured_arch != "120a-real") {
+  const bool supports_sm86 = configured_arch.find("86-real") != std::string_view::npos;
+  const bool supports_sm120 = configured_arch.find("120a-real") != std::string_view::npos;
+  if (!supports_sm86 && !supports_sm120) {
     console::message(std::string("configured CUDA architecture is ") +
-                     std::string(configured_arch) + ", expected 120a-real", true);
+                     std::string(configured_arch) + ", expected 86-real and/or 120a-real", true);
     return false;
   }
 
@@ -85,10 +87,13 @@ bool validate_cuda_target(bool required) {
     console::message("could not query CUDA device 0", true);
     return false;
   }
-  if (properties.major != 12 || properties.minor != 0) {
+  const int device_sm = properties.major * 10 + properties.minor;
+  const bool supported = (device_sm == 86 && supports_sm86) ||
+                         (device_sm == 120 && supports_sm120);
+  if (!supported) {
     console::message(std::string("CUDA device 0 is compute capability ") +
                      std::to_string(properties.major) + "." + std::to_string(properties.minor) +
-                     ", expected 12.0", true);
+                     ", unsupported by configured target " + std::string(configured_arch), true);
     return false;
   }
 
@@ -109,9 +114,10 @@ bool validate_cuda_target(bool required) {
                      std::string(cudaGetErrorString(copy_status)), true);
     return false;
   }
-  if (compiled_arch != 1'200) {
+  const int expected_arch = device_sm * 10;
+  if (compiled_arch != expected_arch) {
     console::message(std::string("kernel was compiled for sm_") + std::to_string(compiled_arch) +
-                     ", expected sm_120", true);
+                     ", expected sm_" + std::to_string(expected_arch), true);
     return false;
   }
 
@@ -124,7 +130,8 @@ bool validate_cuda_target(bool required) {
 
   console::section("GPU");
   console::field("cuda_device", properties.name);
-  console::field("cuda_compute_capability", "12.0");
+  console::field("cuda_compute_capability",
+                 std::to_string(properties.major) + "." + std::to_string(properties.minor));
   console::field("cuda_target_validation", "passed");
   return true;
 }

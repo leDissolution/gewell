@@ -1,7 +1,6 @@
 <img width="1672" height="350" alt="gewell" src="https://github.com/user-attachments/assets/53d54098-4310-4714-a343-a9cf6d84600f" />
 
-Gewell is a single-GPU inference engine for Gemma 4 31B, 26B A4B and EmbeddingGemma 2 on NVIDIA Blackwell
-GPUs with compute capability 12.0 (`sm_120a`) (*potentially* more to come).
+Gewell is a single-GPU inference engine for Gemma 4 31B, 26B A4B, and EmbeddingGemma 2 on NVIDIA Blackwell (sm_120a), with 31B support on Ampere (sm_86, e.g. RTX 3090).
 
 Features include streamed responses, PNG/JPEG image input with configurable
 per-image token budgets, tool conversations, JSON-constrained answers,

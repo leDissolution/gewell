@@ -6,20 +6,20 @@ namespace gewell::gemma4_31b::sm120 {
 
 class RuntimeKvCaches {
  public:
-  explicit RuntimeKvCaches(std::uint32_t global_capacity,
+  explicit RuntimeKvCaches(const model::Layout& layout, std::uint32_t global_capacity,
                            ExecutionCache* persistent = nullptr,
                            kv_cache::ExecutionId execution = 0,
                            kv_cache::Format local = kv_cache::Format::bf16,
                            kv_cache::Format global = kv_cache::Format::bf16)
-      : global_capacity_(global_capacity),
+      : layout_(layout), global_capacity_(global_capacity),
         persistent_(persistent),
         execution_(execution), local_format_(local), global_format_(global) {
     if (persistent_ == nullptr) {
-      local_key_ = std::make_unique<DeviceAllocation>(local_bytes_per_kind());
-      local_value_ =
+      if (layout_.local_layers()) local_key_ = std::make_unique<DeviceAllocation>(local_bytes_per_kind());
+      if (layout_.local_layers()) local_value_ =
           std::make_unique<DeviceAllocation>(local_bytes_per_kind());
-      global_kv_ = std::make_unique<DeviceAllocation>(
-          std::size_t(model::kGlobalLayerCount) * model::kGlobalKvHeadCount * global_capacity *
+      if (layout_.global_layers()) global_kv_ = std::make_unique<DeviceAllocation>(
+          std::size_t(layout_.global_layers()) * model::kGlobalKvHeadCount * global_capacity *
           kv_cache::row_bytes(640, global_format_, 2));
     } else if (execution_ == 0) {
       fail("generation KV cache", "persistent execution is missing");
@@ -27,14 +27,14 @@ class RuntimeKvCaches {
   }
 
   [[nodiscard]] LayerCacheView layer(std::uint32_t layer_index) const {
-    if (layer_index >= model::kLayerCount) {
+    if (layer_index >= layout_.layer_count()) {
       fail("generation KV cache view", "layer is outside the model");
     }
     if (persistent_ != nullptr) {
       return persistent_->layer(execution_, layer_index);
     }
-    if (model::is_global_layer(layer_index)) {
-      const std::size_t slot = layer_index / 6;
+    if (layout_.is_global(layer_index)) {
+      const std::size_t slot = layout_.cache_slot(layer_index);
       const std::size_t elements_per_layer =
           std::size_t(model::kGlobalKvHeadCount) * global_capacity_ * kv_cache::row_words(640, global_format_, 2);
       return {
@@ -45,7 +45,7 @@ class RuntimeKvCaches {
           nullptr, nullptr, 0, 0, 0, 0, global_format_,
       };
     }
-    const std::size_t slot = layer_index - layer_index / 6;
+    const std::size_t slot = layout_.cache_slot(layer_index);
     const std::size_t elements_per_layer =
         static_cast<std::size_t>(model::kLocalKvHeadCount) *
         kLocalCacheCapacity * kv_cache::row_words(model::kLocalHeadSize, local_format_);
@@ -60,19 +60,20 @@ class RuntimeKvCaches {
 
   [[nodiscard]] std::size_t local_bytes() const {
     return persistent_ == nullptr
-               ? local_key_->size() + local_value_->size()
+               ? (local_key_ ? local_key_->size() + local_value_->size() : 0)
                : persistent_->config().local_ring_bytes;
   }
   [[nodiscard]] std::size_t global_bytes() const {
-    return persistent_ == nullptr ? global_kv_->size()
+    return persistent_ == nullptr ? (global_kv_ ? global_kv_->size() : 0)
                                   : persistent_->config().global_page_bytes;
   }
 
  private:
   std::size_t local_bytes_per_kind() const {
-    return std::size_t(model::kLocalLayerCount) * model::kLocalKvHeadCount * kLocalCacheCapacity *
+    return std::size_t(layout_.local_layers()) * model::kLocalKvHeadCount * kLocalCacheCapacity *
         kv_cache::row_bytes(model::kLocalHeadSize, local_format_);
   }
+  const model::Layout& layout_;
   std::uint32_t global_capacity_{};
   ExecutionCache* persistent_{};
   kv_cache::ExecutionId execution_{};

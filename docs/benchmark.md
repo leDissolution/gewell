@@ -1,8 +1,8 @@
 # HTTP benchmark tool
 
-`tools/http-bench` builds a standalone client that measures an already running
-HTTP server. It needs CMake 3.25+, a C++17 compiler, libcurl 7.85+ development
-files, and OpenSSL development files. It does not need CUDA or model weights.
+`tools/http-bench` is a standalone C++ client for benchmarking a running HTTP
+server. It requires CMake 3.25+, a C++17 compiler, libcurl 7.85+ dev files, and
+OpenSSL dev files (no CUDA or model weights).
 
 ```bash
 cmake -S tools/http-bench -B build/http-bench -DCMAKE_BUILD_TYPE=Release
@@ -13,21 +13,13 @@ build/http-bench/gewell-http-bench \
   --output /tmp/gewell-http-measurement
 ```
 
-The output directory must not exist. `--plan` validates the scenario and shows
-the selected matrix without opening connections or writing results. Omit
-`--scenario` to run every scenario. The bundled scenarios exercise the client;
-measure real deployments with representative prompts and output lengths.
+- The output directory must not exist.
+- `--plan` validates scenarios and prints the matrix without sending requests.
+- Omit `--scenario` to run all scenarios.
+- Use `--api-key-env VAR` or `--api-key-file PATH` when benchmarking behind an
+  authenticated proxy (keys are never written to result files).
 
-The client records per-request timing and results, including streaming latency
-and throughput. Compare runs that share the artifact, settings, prompts,
-concurrency, and measurement boundaries; server-side token rates exclude
-client and queueing time.
-
-`--help` lists timeout, output-limit, and authentication options. When measuring
-a proxy that requires authentication, `--api-key-env VARIABLE` or
-`--api-key-file PATH` supplies a key without writing it to the result files.
-
-Its protocol tests use a local fixture server and Python:
+Run its local protocol tests:
 
 ```bash
 cmake -S tools/http-bench -B build/http-bench -DBUILD_TESTING=ON

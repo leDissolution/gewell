@@ -26,6 +26,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tools import bf16_artifact as bf16
+from tools.dense_layout import source_specs
 from tools import nvfp4_artifact as native
 from tools.safetensors_source import (Weight, read_snapshot, materialize_bf16, warn_precision)
 from tools.serving_assets import MANIFEST_SCHEMA_VERSION, publish_serving_assets, read_serving_assets
@@ -287,7 +288,7 @@ def build_manifest(artifact, specs, origins, mask, input_scales, source_info, se
         "layout": {"alignment": bf16.ALIGNMENT, "logical_data_bytes": artifact.header.logical_data_bytes,
                    "payload_bytes": artifact.header.payload_bytes, "physical_tensor_count": len(specs),
                    "logical_tensor_count": len(specs) + 1, "target": "sm_120a"},
-        "aliases": [{"logical_id": bf16.LM_HEAD_LOGICAL_ID, "name": "lm_head.weight",
+        "aliases": [{"logical_id": bf16.lm_head_logical_id(len(specs)), "name": "lm_head.weight",
                      "target": "embed_tokens.weight", "target_physical_id": 0}],
         "serving": serving,
         "source": {**source_info, "mask": mask, "mask_sha256": hashlib.sha256(mask.encode()).hexdigest(),
@@ -317,7 +318,7 @@ def _publish_no_replace(partial, final):
 
 def convert(source_path: Path, mask: str, input_scales: dict, output: Path,
             serving_snapshot: Path | None = None) -> tuple[Path, Path]:
-    specs = bf16.expected_tensor_specs()
+    specs = source_specs(source_path)
     snapshot = is_snapshot(source_path)
     if snapshot:
         source, selected, scales, calibration = prepare_snapshot(source_path, specs, mask, input_scales)
@@ -394,7 +395,7 @@ def convert(source_path: Path, mask: str, input_scales: dict, output: Path,
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--architecture", choices=("gemma4_31b", "gemma4_26b_a4b"),
-                        default="gemma4_31b", help="fixed model architecture (independent of serving alias)")
+                        default="gemma4_31b", help="block architecture (dense layer sequence is read from the source)")
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--snapshot", type=Path, help="safetensors file or directory for the selected architecture")
     inputs.add_argument("--artifact", type=Path, help="native source weights")
@@ -412,11 +413,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             from tools.gemma4_26b_convert import convert_bundle
             print(json.dumps(convert_bundle(args), indent=2))
             return 0
-        specs = bf16.expected_tensor_specs()
         if args.verify is not None:
             with args.verify.open("rb") as stream:
                 is_native = stream.read(8) != bf16.MAGIC
-            result = native.verify_artifact_file(args.verify, specs, native=is_native)
+            result = native.verify_artifact_file(args.verify, source_specs(args.verify), native=is_native)
             print(f"Verified {result.path}: {result.file_sha256}")
             return 0
         source_path = args.snapshot or args.artifact
@@ -425,6 +425,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         mask = args.mask.read_text() if args.mask else ""
         scales = bf16.load_json_object(args.input_scales) if args.input_scales else {}
         if args.plan:
+            specs = source_specs(source_path)
             if args.snapshot:
                 _, selected, _, calibration = prepare_snapshot(source_path, specs, mask, scales)
             else:
@@ -432,6 +433,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             read_serving_assets(args.serving_snapshot or (source_path if source_path.is_dir() else source_path.parent))
             sizes = [native.tensor_bytes(spec, storage) for spec, storage in zip(specs, selected, strict=True)]
             print(json.dumps({"format": native.MIXED_FORMAT_NAME,
+                              "layers": 1 + max(spec.layer for spec in specs),
+                              "physical_tensor_count": len(specs),
                               "fp8_projections": sum(x == native.StorageType.FP8_W8A8 for x in selected),
                               "nvfp4_projections": sum(x == native.StorageType.NVFP4_W4A4 for x in selected),
                               "activation_scales": {origin: sum(value == origin for value in calibration["origins"].values())

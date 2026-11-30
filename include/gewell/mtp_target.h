@@ -3,6 +3,7 @@
 #include "gewell/kv_view.h"
 #include "gewell/attention_compute.h"
 
+#include "gewell/models/gemma4/31b/layout.h"
 #include "gewell/models/gemma4/31b/model.h"
 #include "gewell/models/gemma4/31b/sm120/fp8_projections.h"
 #include "gewell/models/gemma4/31b/sm120/nvfp4_projections.h"
@@ -19,9 +20,9 @@ namespace gewell::mtp_target {
 using BFloat16 = __nv_bfloat16;
 inline constexpr std::uint32_t kMaxVerifierRows = 4096;
 inline constexpr std::uint32_t kMaxDepth = kMaxVerifierRows - 1;
-using Weights = std::array<const BFloat16*, gemma4_31b::kLogicalTensorCount>;
+using Weights = std::vector<const BFloat16*>;
 
-using Caches = std::array<kv_cache::DeviceView, gemma4_31b::kLayerCount>;
+using Caches = std::vector<kv_cache::DeviceView>;
 
 // Tokens occupy consecutive rows within each request. Every request supplies
 // private KV staging, whose physical slot stride may exceed its current rows.
@@ -46,7 +47,8 @@ void commit_staged_rows(const Caches& caches, std::uint32_t base_position,
                         std::uint32_t source_rows,
                         std::uint32_t capacity_rows, const void* staging,
                         std::size_t staging_size, std::uint32_t commit_rows,
-                        cudaStream_t stream);
+                        cudaStream_t stream,
+                        const gemma4_31b::Layout& layout = gemma4_31b::standard_layout());
 
 struct CommitInput {
   const Caches* caches{};
@@ -61,7 +63,8 @@ struct CommitInput {
 // Commit independent accepted prefixes with one launch per model layer and
 // bounded groups of 32 requests. Validation completes before any cache write.
 void commit_staged_rows_batch(const std::vector<CommitInput>& inputs,
-                              cudaStream_t stream);
+                              cudaStream_t stream,
+                              const gemma4_31b::Layout& layout = gemma4_31b::standard_layout());
 
 // Target execution for supplied consecutive tokens. All per-layer current KV
 // lives in caller-provided staging; run() never writes committed cache contents.
@@ -75,11 +78,17 @@ class Verifier {
            nvfp4::ActivationPolicy activation_policy = nvfp4::ActivationPolicy::always,
            const fp8::Weights* fp8_weights = nullptr,
            attention::Compute local_compute = attention::Compute::bf16,
-           attention::Compute global_compute = attention::Compute::bf16);
+           attention::Compute global_compute = attention::Compute::bf16,
+           const gemma4_31b::Layout& layout = gemma4_31b::standard_layout());
   ~Verifier();
   Verifier(const Verifier&) = delete;
   Verifier& operator=(const Verifier&) = delete;
-  static std::size_t staging_bytes(std::uint32_t capacity_rows);
+  static std::size_t staging_bytes(std::uint32_t capacity_rows,
+                                   std::uint32_t local_layers,
+                                   std::uint32_t global_layers);
+  static std::size_t staging_bytes(
+      std::uint32_t capacity_rows,
+      const gemma4_31b::Layout& layout = gemma4_31b::standard_layout());
   std::size_t scratch_bytes() const;
   void prepare(std::uint32_t rows);
   void run(const std::uint32_t* device_tokens, std::uint32_t base_position,

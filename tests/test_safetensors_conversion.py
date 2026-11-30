@@ -42,7 +42,7 @@ def serving(directory):
 
 
 def run_convert(path, output, mask="", scales=None):
-    with patch.object(bf16, "expected_tensor_specs", return_value=specs()):
+    with patch.object(convert, "source_specs", return_value=specs()):
         result, manifest = convert.convert(path, mask, scales or {}, output)
     assert result.name == "weights.gwt"
     metadata = json.loads(manifest.read_text())
@@ -182,10 +182,10 @@ def test_plan_validates_without_writing_and_failed_conversion_is_not_published(t
     output = tmp_path / "output"
     mask = tmp_path / "target.mask"
     mask.write_text("0 gate_proj bf16\n")
-    with patch.object(bf16, "expected_tensor_specs", return_value=specs()), pytest.warns(UserWarning):
+    with patch.object(convert, "source_specs", return_value=specs()), pytest.warns(UserWarning):
         assert convert.main(["--snapshot", str(source), "--mask", str(mask), "--plan", "--output", str(output)]) == 0
     assert not output.exists()
-    with patch.object(bf16, "expected_tensor_specs", return_value=specs()), \
+    with patch.object(convert, "source_specs", return_value=specs()), \
          patch.object(convert, "publish_serving_assets", side_effect=OSError("copy failed")):
         with pytest.raises(OSError, match="copy failed"):
             convert.convert(source, "", {}, output)

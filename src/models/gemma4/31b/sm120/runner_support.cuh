@@ -38,10 +38,12 @@ inline void write_exclusive(const std::filesystem::path& path, const void* data,
 }
 
 
-inline void validate_cuda_device() {
+inline int validate_cuda_device() {
   constexpr std::string_view configured_arch = GEWELL_CUDA_ARCHITECTURE;
-  if (configured_arch != "120a-real") {
-    fail("CUDA target", "binary was not configured for 120a-real");
+  const bool supports_sm86 = configured_arch.find("86-real") != std::string_view::npos;
+  const bool supports_sm120 = configured_arch.find("120a-real") != std::string_view::npos;
+  if (!supports_sm86 && !supports_sm120) {
+    fail("CUDA target", "binary was not configured for 86-real or 120a-real");
   }
   int count = 0;
   check_cuda(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
@@ -51,14 +53,24 @@ inline void validate_cuda_device() {
   cudaDeviceProp properties{};
   check_cuda(cudaGetDeviceProperties(&properties, 0),
              "cudaGetDeviceProperties");
-  if (properties.major != 12 || properties.minor != 0) {
-    fail("CUDA target", "device 0 is not sm_120");
+  const int device_sm = properties.major * 10 + properties.minor;
+  if (!((device_sm == 86 && supports_sm86) || (device_sm == 120 && supports_sm120))) {
+    fail("CUDA target", "device 0 is sm_" + std::to_string(device_sm) +
+                            ", unsupported by configured target " + std::string(configured_arch));
   }
   check_cuda(cudaSetDevice(0), "cudaSetDevice");
   console::section("GPU");
   console::field("cuda_device", properties.name);
   console::field("cuda_compute_capability",
                  std::to_string(properties.major) + "." + std::to_string(properties.minor));
+  return device_sm;
+}
+
+inline void require_sm120(int device_sm, std::string_view feature) {
+  if (device_sm != 120) {
+    fail("CUDA target", std::string(feature) + " requires SM 12.0; device 0 is sm_" +
+                            std::to_string(device_sm));
+  }
 }
 
 inline artifact::Digest sha256_bytes(const void* data, std::size_t bytes) {

@@ -23,10 +23,14 @@ enum class Model { gemma4_31b, gemma4_26b_a4b };
 // All weights are borrowed device pointers, ordered within the component:
 // embedding, four eleven-tensor layers, final norm,
 // pre-projection, post-projection. The assistant embedding is its output head.
+// A non-null assistant_scales[i] indicates that assistant[i] stores H256-rotated
+// symmetric INT8 weights with per-row FP32 scales at assistant_scales[i].
 struct Weights {
   const BFloat16* target_embedding{};
   std::array<const BFloat16*, 48> assistant{};
   const BFloat16* target_global_k_norm{};
+  const BFloat16* host_target_embedding{};
+  std::array<const float*, 48> assistant_scales{};
 };
 
 // Target layers 58/59 (31B) or 28/29 (26B) supply local/global KV.

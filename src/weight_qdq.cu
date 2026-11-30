@@ -258,11 +258,11 @@ void detail::apply_tensor(DeviceState& state, Type type, BFloat16* values,
 }
 
 
-Mask Mask::Parse(std::string_view source, std::string source_name) {
+Mask Mask::Parse(std::string_view source, std::string source_name, const model::Layout& layout) {
   if (source.size() > kMaximumMaskBytes) {
     fail(source_name + ": QDQ mask exceeds 1 MiB");
   }
-  Mask result;
+  Mask result(layout);
   result.has_source_ = true;
   result.source_name_ = std::move(source_name);
   result.source_sha256_ = sha256(source);
@@ -302,10 +302,10 @@ Mask Mask::Parse(std::string_view source, std::string source_name) {
     }
     const std::size_t projection = *projection_index(*role);
     if (layer_text == "*") {
-      for (std::uint32_t layer_index = 0; layer_index < model::kLayerCount;
+      for (std::uint32_t layer_index = 0; layer_index < layout.layer_count();
            ++layer_index) {
         if (*role == model::TensorRole::v_proj &&
-            model::is_global_layer(layer_index)) {
+            layout.is_global(layer_index)) {
           continue;
         }
         result.types_[layer_index][projection] = *type;
@@ -318,12 +318,12 @@ Mask Mask::Parse(std::string_view source, std::string source_name) {
     const char* const end = begin + layer_text.size();
     const auto parsed = std::from_chars(begin, end, layer_index);
     if (layer_text.empty() || parsed.ec != std::errc{} ||
-        parsed.ptr != end || layer_index >= model::kLayerCount) {
+        parsed.ptr != end || layer_index >= layout.layer_count()) {
       parse_fail(result.source_name_, line_number,
-                 "layer must be '*' or an integer in 0..59");
+                 "layer must be '*' or an index in the model layout");
     }
     if (*role == model::TensorRole::v_proj &&
-        model::is_global_layer(layer_index)) {
+        layout.is_global(layer_index)) {
       parse_fail(result.source_name_, line_number,
                  "global layers do not have v_proj");
     }
@@ -332,7 +332,7 @@ Mask Mask::Parse(std::string_view source, std::string source_name) {
   return result;
 }
 
-Mask Mask::Load(const std::string& path) {
+Mask Mask::Load(const std::string& path, const model::Layout& layout) {
   std::ifstream input(path, std::ios::binary | std::ios::ate);
   if (!input) {
     fail("open QDQ mask " + path + " failed");
@@ -352,25 +352,25 @@ Mask Mask::Load(const std::string& path) {
   if (!input) {
     fail("read QDQ mask " + path + " failed");
   }
-  return Parse(source, path);
+  return Parse(source, path, layout);
 }
 
 Type Mask::type_for(const model::TensorSpec& tensor) const {
-  if (tensor.layer < 0 || tensor.layer >= model::kLayerCount) {
+  if (tensor.layer < 0 || tensor.layer >= layout_.layer_count()) {
     return Type::bf16;
   }
   return type_for(static_cast<std::uint32_t>(tensor.layer), tensor.role);
 }
 
 Type Mask::type_for(std::uint32_t layer, model::TensorRole role) const {
-  if (layer >= model::kLayerCount) {
-    fail("QDQ lookup layer is outside 0..59");
+  if (layer >= layout_.layer_count()) {
+    fail("QDQ lookup layer is outside model layout");
   }
   const std::optional<std::size_t> projection = projection_index(role);
   if (!projection.has_value()) {
     return Type::bf16;
   }
-  if (role == model::TensorRole::v_proj && model::is_global_layer(layer)) {
+  if (role == model::TensorRole::v_proj && layout_.is_global(layer)) {
     fail("QDQ lookup requested nonexistent global v_proj");
   }
   return types_[layer][*projection];
@@ -412,7 +412,7 @@ std::string_view type_name(Type type) {
 
 SelectionSummary summarize(const Mask& mask) {
   SelectionSummary result;
-  for (const model::TensorSpec& tensor : model::kPhysicalTensors) {
+  for (const model::TensorSpec& tensor : mask.layout().specs()) {
     if (!projection_index(tensor.role).has_value()) {
       continue;
     }
@@ -428,12 +428,14 @@ ApplySummary apply_in_place(const Mask& mask,
                             const artifact::ArtifactFile& file,
                             void* device_payload) {
   ApplySummary result;
-  result.selection = summarize(mask);
+  if (mask.has_source() && mask.layout().kinds() != file.layout().kinds())
+    fail("QDQ mask layout differs from the artifact");
+  result.selection = summarize(mask.has_source() ? mask : Mask(file.layout()));
   // Native precision is stored in the artifact. A supplied mask asserts that
   // representation; changing native/BF16 selection requires offline repacking.
   for (const auto& entry : file.entries()) {
-    const auto& tensor = model::kPhysicalTensors[entry.physical_id];
-    const auto selected = mask.type_for(tensor);
+    const auto& tensor = file.layout().specs()[entry.physical_id];
+    const auto selected = mask.has_source() ? mask.type_for(tensor) : Type::bf16;
     const auto stored = entry.storage_type == artifact::StorageType::nvfp4_w4a4
         ? Type::nvfp4_w4a4 : entry.storage_type == artifact::StorageType::fp8_w8a8
         ? Type::fp8_w8a8 : Type::bf16;
@@ -464,7 +466,7 @@ ApplySummary apply_in_place(const Mask& mask,
     auto* const base = static_cast<std::uint8_t*>(device_payload);
     for (const artifact::TensorEntry& entry : file.entries()) {
       const model::TensorSpec& tensor =
-          model::kPhysicalTensors[entry.physical_id];
+          file.layout().specs()[entry.physical_id];
       const Type type = mask.type_for(tensor);
       if (type == Type::bf16 || type == Type::nvfp4_w4a4 || type == Type::fp8_w8a8) {
         continue;

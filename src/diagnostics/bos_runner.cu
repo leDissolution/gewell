@@ -592,6 +592,7 @@ class WeightArena {
     if (allocation_.size() != artifact::kPayloadBytes) {
       fail("weight arena", "artifact payload size differs from contract");
     }
+    if (!file.layout().standard()) fail("BOS oracle", "requires standard 60-layer layout");
     const auto* source = file.payload_data();
     auto* destination = static_cast<std::uint8_t*>(allocation_.data());
     std::size_t copied = 0;

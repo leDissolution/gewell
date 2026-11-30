@@ -1,7 +1,7 @@
 # Launch and first request
 
-Start with a [built executable](build.md) and a complete [model bundle](models.md).
-For a BF16 bundle on a 96 GiB RTX PRO 6000:
+With a [built binary](build.md) and a [model bundle](models.md), start the HTTP
+server:
 
 ```bash
 MODEL_DIR=/absolute/path/to/gemma-4-31b-bundle
@@ -9,80 +9,54 @@ build/gewell serve-http --model-dir "$MODEL_DIR" --max-batch 1 \
   --kv-cache-gpu-mib 8192 --model gemma-4-31b
 ```
 
-The listener defaults to `127.0.0.1:6311`. The named values set the maximum
-active batch size and GPU KV-cache budget in MiB. This example reserves 8 GiB
-for cache with one active request. Weights and executor scratch require
-additional VRAM. Startup prints memory accounting, context capacity, and
-readiness; reduce batch/cache capacity if the chosen bundle does not fit.
+This binds `127.0.0.1:6311`, allows 1 active request, and reserves 8 GiB for
+KV cache (weights and executor scratch sit outside that budget). Startup prints
+memory accounting and readiness.
 
-In another terminal, wait for readiness and inspect the model:
+In another terminal, check health and send a streaming chat request:
 
 ```bash
 curl --fail http://127.0.0.1:6311/health
 curl --fail http://127.0.0.1:6311/v1/models
-```
 
-Then request a streamed response:
-
-```bash
 curl --fail-with-body --no-buffer http://127.0.0.1:6311/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"gemma-4-31b","messages":[{"role":"user","content":"Explain what a GPU does in two sentences."}],"max_tokens":128,"temperature":0,"stream":true,"stream_options":{"include_usage":true}}'
 ```
 
-The response is Server-Sent Events, ending with `data: [DONE]`. Use
-`"stream":false` for one JSON response. Client requests must use the model
-name supplied by `--model`.
+Streaming returns Server-Sent Events ending with `data: [DONE]`; pass
+`"stream":false` for a single JSON response. Requests must match `--model`.
 
-Clients that support an OpenAI-compatible Chat Completions endpoint can use
-`http://127.0.0.1:6311/v1` as their base URL. The native listener binds to
-loopback by default and has no authentication configuration. `--host` accepts
-an alternate IPv4 bind address; non-loopback exposure requires appropriate
-network controls. See the [HTTP subset](http-api.md) for supported controls and
-transport limits.
+OpenAI-compatible clients can point their base URL at `http://127.0.0.1:6311/v1`.
+There is no built-in authentication; use `--host` to bind another IPv4 address
+only behind your own network controls. See [HTTP API](http-api.md) for the full
+endpoint surface.
 
-## Runtime choices
+## Common runtime options
 
-For concurrent requests and optional prefix spill to CPU memory:
+Enable batching and CPU prefix spill:
 
 ```bash
 build/gewell serve-http --model-dir "$MODEL_DIR" --max-batch 4 \
-  --kv-cache-gpu-mib 8192 --model gemma-4-31b --kv-cache-cpu-mib 1024
+  --kv-cache-gpu-mib 8192 --kv-cache-cpu-mib 1024 --model gemma-4-31b
 ```
 
-Batch capacity is a limit on concurrent active executions. Feasible context
-length per request changes with concurrency and cache use; it is not fixed
-by batch capacity alone.
+- **MTP speculative decoding:** `--assistant /path/to/model.safetensors --mtp-depth 3`
+  (BF16 or W8 assistant; omitting `--assistant` forces depth `0`).
+- **Vision input:** `--vision /path/to/vision.safetensors` (BF16 or W8 vision).
+  Images default to 280 soft tokens each; change the default with
+  `--image-max-soft-tokens N` or per request via
+  `"mm_processor_kwargs":{"max_soft_tokens":1120}`. Supported budgets:
+  `70`, `140`, `280`, `560`, `1120`.
+- **FP8 KV & attention:** `--kv-local-format fp8 --kv-global-format fp8`
+  compresses KV storage. `--attention-local-compute fp8` and
+  `--attention-global-compute fp8` opt into FP8 attention matmuls for text
+  prefill, decode, and MTP (image chunks stay BF16). Weight precision comes from
+  the bundle itself.
 
-Add `--assistant /path/to/model.safetensors --mtp-depth 3` to enable three assistant proposals per speculative cycle.
-Add `--vision /path/to/vision.safetensors` to enable image input. Omitted
-components are not loaded; a positive depth without an assistant warns and
-falls back to zero.
-MTP defaults to zero; its speed depends on acceptance rate and workload, and
-its staging buffers count against the configured memory budget.
+## Logs, metrics, and shutdown
 
-Images default to a budget of 280 soft tokens each. Add
-`--image-max-soft-tokens 1120` after `serve-http` for a larger server default,
-or select a budget per request with
-`"mm_processor_kwargs":{"max_soft_tokens":1120}`. Supported budgets are
-70, 140, 280, 560, and 1120; requests can override the default in either
-direction. Larger budgets use more time and memory. See
-[image controls and capacity](http-api.md#images) for examples and buffer limits.
-
-Use `--kv-local-format fp8 --kv-global-format fp8` to opt into compressed KV
-storage. `--attention-global-compute fp8` separately opts into FP8 global
-attention matmuls for text prefill, decode, and both MTP paths. The independent
-`--attention-local-compute` option covers local attention in those same phases.
-Image-containing prefill chunks retain BF16 attention. Both choices can change
-outputs; validate quality for your workload. Weight precision comes from the
-artifact itself.
-
-## Logs and shutdown
-
-Console logs are readable text by default. Add `--log-format json` for JSON
-Lines. `run-jobs` reserves stdout for its protocol and sends diagnostics to
-stderr; ordinary commands and HTTP serving log to stdout with errors on stderr.
-
-`GET /metrics` exposes Prometheus metrics. `GET /v1/cache/index` reports retained
-prefixes and active executions. Stop the server with Ctrl-C or SIGTERM; it
-cancels pending work and releases GPU resources before exiting.
+Logs default to human-readable text; pass `--log-format json` for JSONL.
+`GET /metrics` exposes Prometheus metrics, and `GET /v1/cache/index` shows
+retained prefixes and active executions. Stop with Ctrl-C or `SIGTERM` to cancel
+pending work and release GPU memory cleanly.

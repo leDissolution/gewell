@@ -1,11 +1,11 @@
 #pragma once
 
 #include "gewell/fp8_linear.h"
-#include "gewell/models/gemma4/31b/model.h"
+#include "gewell/models/gemma4/31b/layout.h"
 #include "gewell/models/gemma4/31b/sm120/projection_fusion.h"
 
 #include <algorithm>
-#include <array>
+#include <vector>
 #include <map>
 #include <memory>
 #include <set>
@@ -15,7 +15,7 @@
 
 namespace gewell::fp8 {
 
-using Weights = std::array<Weight, gemma4_31b::kLogicalTensorCount>;
+using Weights = std::vector<Weight>;
 
 inline bool adjacent(Weight first, Weight second, std::size_t elements) {
   return first.data && second.data && first.input_scale == second.input_scale &&
@@ -23,9 +23,10 @@ inline bool adjacent(Weight first, Weight second, std::size_t elements) {
           reinterpret_cast<std::uintptr_t>(first.data) + elements;
 }
 
-inline Weight qkv_weight(const Weights& weights, unsigned layer) {
-  const auto q = 2 + 14 * layer - layer / 6;
-  const bool global = gemma4_31b::is_global_layer(layer);
+inline Weight qkv_weight(const Weights& weights, unsigned layer,
+                         const gemma4_31b::Layout& layout = gemma4_31b::standard_layout()) {
+  const auto q = layout.weights().at(layer).q_proj;
+  const bool global = layout.is_global(layer);
   if (!weights[q].channel_scales ||
       !adjacent(weights[q], weights[q + 1],
                 std::size_t(global ? 16384 : 8192) * gemma4_31b::kHiddenSize) ||
@@ -43,15 +44,16 @@ inline Weight gate_up_weight(Weight gate, Weight up) {
 // prepare runs before capture and run only enqueues work.
 class ProjectionPlans {
  public:
-  ProjectionPlans(cublasLtHandle_t handle, const Weights& weights)
+  ProjectionPlans(cublasLtHandle_t handle, const Weights& weights,
+                  const gemma4_31b::Layout& layout = gemma4_31b::standard_layout())
       : handle_(handle) {
-    for (std::size_t id = 0; id < gemma4_31b::kPhysicalTensorCount; ++id) {
-      const auto& spec = gemma4_31b::kPhysicalTensors[id];
+    for (std::size_t id = 0; id < layout.specs().size(); ++id) {
+      const auto& spec = layout.specs()[id];
       if (weights[id].data)
         shapes_.emplace(spec.shape.dimensions[1], spec.shape.dimensions[0], false);
-      if (spec.role == gemma4_31b::TensorRole::q_proj && qkv_weight(weights, spec.layer).data)
+      if (spec.role == gemma4_31b::TensorRole::q_proj && qkv_weight(weights, spec.layer, layout).data)
         shapes_.emplace(gemma4_31b::kHiddenSize,
-            gemma4_31b::sm120::fusion::qkv_width(gemma4_31b::is_global_layer(spec.layer)), true);
+            gemma4_31b::sm120::fusion::qkv_width(layout.is_global(spec.layer)), true);
       if (spec.role == gemma4_31b::TensorRole::gate_proj &&
           gate_up_weight(weights[id], weights[id + 1]).data)
         shapes_.emplace(gemma4_31b::kHiddenSize, 2 * gemma4_31b::kMlpSize, true);

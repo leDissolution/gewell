@@ -9,6 +9,7 @@ namespace gewell::gemma4_31b::sm120 {
 class PreparedImage {
  public:
   explicit PreparedImage(const WeightArena& weights);
+  explicit PreparedImage(vision_executor::VisionWeightSlice weights);
   // Enqueues upload and encoding. Input bytes must remain live until stream
   // completion. Consumers must use this stream or synchronize before reading.
   void prepare(const std::vector<std::uint8_t>& pixels,

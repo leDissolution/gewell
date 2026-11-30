@@ -73,6 +73,7 @@
 
 #include "gewell/runtime/scheduler.h"
 #include "models/gemma4/31b/sm120/runtime_backend.h"
+#include "models/gemma4/31b/g32/runtime_backend.h"
 #include "models/gemma4/26b_a4b/sm120/runtime_backend.h"
 #include "models/gemma4/26b_a4b/sm120/mtp_staging.cuh"
 #include "models/gemma4/26b_a4b/sm120/replay.cuh"
@@ -788,6 +789,131 @@ int run_generation26(const std::string& artifact_path,
   return 0;
 }
 
+int run_generation_g32(artifact::ArtifactFile file,
+                       const std::vector<std::uint32_t>& prompt,
+                       std::uint32_t count, const std::string& output_path,
+                       const std::string& logits_path, const GenerationSettings& settings,
+                       const std::string& qdq_path,
+                       std::shared_ptr<const runtime::ImageInput> image = {}) {
+  if (!qdq_path.empty()) fail("generation", "G32 backend does not support --qdq-mask");
+  BatchLimits limits;
+  limits.capacity = 1;
+  limits.max_horizon = generation_cache_capacity(prompt.size(), count);
+  limits.prefill_chunk_tokens = checked_prefill_chunk_tokens(settings.prefill_chunk_tokens);
+  limits.prefill_batch_tokens = checked_prefill_batch_tokens(
+      settings.prefill_batch_tokens, limits.prefill_chunk_tokens);
+  limits.plan_rows = std::min<std::size_t>(prompt.size(), limits.prefill_chunk_tokens);
+  limits.mtp_depth = settings.mtp_depth;
+  limits.local_kv_format = settings.local_kv_format;
+  limits.global_kv_format = settings.global_kv_format;
+  limits.local_attention_compute = settings.local_attention_compute;
+  limits.global_attention_compute = settings.global_attention_compute;
+  limits.sampled = settings.temperature > 0 && settings.top_p > 0 && settings.top_k != 1;
+  limits.captures = !logits_path.empty();
+  const auto cache_geom = sm120::cache_geometry(file.layout());
+  const auto geometry = kv_cache::compact_pool_config(
+      cache_geom, kv_cache::kMib, 0,
+      limits.index_bytes, limits.local_kv_format, limits.global_kv_format);
+  const auto pages = (limits.max_horizon + geometry.global_page_tokens - 1) / geometry.global_page_tokens;
+  const auto staging = limits.mtp_depth
+      ? mtp_target::Verifier::staging_bytes(limits.mtp_depth + 1, file.layout()) : 0;
+  const auto base = geometry.local_ring_bytes + geometry.page_table_bytes +
+      pages * geometry.global_page_bytes + staging;
+  limits.kv_bytes = base;
+  for (;;) {
+    const auto cfg = kv_cache::compact_pool_config(
+        cache_geom, limits.kv_bytes, 0,
+        kv_cache::kDefaultIndexBytes, limits.local_kv_format, limits.global_kv_format);
+    const auto bytes = base + sm120::hidden_slot_capacity(cfg) * model::kHiddenSize * sizeof(BFloat16);
+    const auto rounded = (bytes + kv_cache::kMib - 1) / kv_cache::kMib * kv_cache::kMib;
+    if (rounded == limits.kv_bytes) break;
+    limits.kv_bytes = rounded;
+  }
+  validate_cuda_device();
+  console::field("architecture", "gemma4_31b_g32");
+  console::field("generation_kv_budget_bytes", limits.kv_bytes);
+  auto backend = gemma4_31b::g32::make_runtime_backend(
+      std::move(file), limits,
+      settings.mtp_depth ? settings.assistant_path : "", settings.vision_path);
+  std::unique_ptr<GenerationLogitsOutput> logits;
+  if (limits.captures) logits = std::make_unique<GenerationLogitsOutput>(logits_path, count);
+  std::vector<std::uint32_t> output_tokens;
+  BatchCallbacks callbacks;
+  callbacks.ready = [](auto&) { return true; };
+  callbacks.start = [](auto&) {};
+  callbacks.finish = [&](auto& request) { output_tokens = request.outputs; };
+  callbacks.emit = [&](auto&, const auto*, std::size_t rows, const void* data, const TokenLogprobs*) {
+    if (logits) for (std::size_t row = 0; row < rows; ++row)
+      logits->write_host_row(static_cast<const std::uint8_t*>(data) + row * kGenerationLogitRowBytes);
+  };
+  callbacks.reject = [](auto&, const std::string& error, BatchFailure) { fail("generation", error); };
+  BatchSignalScope signals;
+  BatchScheduler scheduler(std::move(backend), limits, std::move(callbacks));
+  BatchRequest request;
+  request.id = "generation";
+  request.prompt = std::make_shared<const std::vector<std::uint32_t>>(prompt);
+  request.max_new_tokens = count;
+  request.sampling = {settings.temperature, settings.top_p, settings.top_k};
+  request.seed = settings.seed.value_or(std::random_device{}());
+  request.rng.seed(request.seed);
+  request.capture_logits = limits.captures;
+  request.honor_eos = bool(image);
+  if (image) request.images.push_back(std::move(image));
+  scheduler.submit(std::move(request));
+  scheduler.register_requests();
+  while (scheduler.has_pending()) {
+    if (batch_interrupted) fail("generation", "interrupted; incomplete output is not published");
+    if (!scheduler.step()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  const auto& result = scheduler.requests.front();
+  if (result.phase == BatchPhase::cancelled || output_tokens.empty() ||
+      (!result.honor_eos && output_tokens.size() != count))
+    fail("generation", "request did not complete");
+  const auto encoded = write_generation_output(output_path, output_tokens);
+  if (logits) {
+    try { logits->publish(output_tokens.size()); }
+    catch (...) { ::unlink(output_path.c_str()); throw; }
+  }
+  console::field("generation_prefill_wall_seconds", result.prefill_seconds);
+  console::field("generation_decode_wall_seconds", result.decode_seconds);
+  if (result.prefill_gpu_seconds > 0)
+    console::field("generation_prefill_gpu_tokens_per_second", prompt.size() / result.prefill_gpu_seconds);
+  else
+    console::field("generation_prefill_gpu_tokens_per_second", "n/a");
+  const auto decode_tokens = output_tokens.size() - 1;
+  console::field("generation_decode_tokens_fed", decode_tokens);
+  if (decode_tokens && result.decode_gpu_seconds > 0)
+    console::field("generation_decode_gpu_tokens_per_second", decode_tokens / result.decode_gpu_seconds);
+  else
+    console::field("generation_decode_gpu_tokens_per_second", "n/a");
+  console::field("generation_mtp_rejected_cycles", scheduler.mtp_rejected_cycles);
+  console::field("generation_mtp_draft_gpu_milliseconds", scheduler.mtp_draft_gpu_seconds * 1000);
+  console::field("generation_mtp_verify_gpu_milliseconds", scheduler.mtp_verify_gpu_seconds * 1000);
+  console::field("generation_mtp_select_gpu_milliseconds", scheduler.mtp_select_gpu_seconds * 1000);
+  console::field("generation_first_token", output_tokens.front());
+  console::field("generation_last_token", output_tokens.back());
+  console::field("generation_output_bytes", encoded.size());
+  console::field("generation_output_tokens", output_tokens.size());
+  console::field("generation_output_file", output_path);
+  console::field("generation_output_sha256", artifact::digest_hex(sha256_bytes(encoded.data(), encoded.size())));
+  console::field("generation_mtp_cycles", result.mtp_cycles);
+  console::field("generation_mtp_proposed", result.mtp_proposed);
+  console::field("generation_mtp_accepted", result.mtp_accepted);
+  console::field("generation_prefill_gpu_milliseconds", result.prefill_gpu_seconds * 1000);
+  console::field("generation_decode_gpu_milliseconds", result.decode_gpu_seconds * 1000);
+  if (logits) {
+    console::field("generation_logits_dtype", "bf16_le");
+    console::field("generation_logits_layout", "token_major_post_softcap");
+    console::field("generation_logits_bytes", output_tokens.size() * kGenerationLogitRowBytes);
+    console::field("generation_logits_file", logits_path);
+    console::field("generation_logits_rows", output_tokens.size());
+    console::field("generation_logits_columns", model::kVocabSize);
+  } else {
+    console::field("generation_logits_file", "disabled");
+  }
+  return 0;
+}
+
 int run_loaded_generation(const WeightArena& weights,
                           const std::vector<std::uint32_t>& prompt,
                           std::uint32_t new_token_count,
@@ -970,9 +1096,10 @@ int run_generate(const std::string& artifact_path,
       settings.top_k > model::kVocabSize)
     fail("sampling settings", "invalid temperature, top-p, or top-k");
 
+  const auto dense_layout = is_26b ? model::standard_layout() : artifact::ArtifactFile::Open(artifact_path).layout();
   const qdq::Mask qdq_mask = is_26b || qdq_mask_path.empty()
-                                 ? qdq::Mask{}
-                                 : qdq::Mask::Load(qdq_mask_path);
+                                 ? qdq::Mask(dense_layout)
+                                 : qdq::Mask::Load(qdq_mask_path, dense_layout);
   const qdq::SelectionSummary qdq_selection = qdq::summarize(qdq_mask);
   const std::vector<std::uint32_t> prompt =
       read_generation_prompt(prompt_path);
@@ -1032,8 +1159,12 @@ int run_generate(const std::string& artifact_path,
   artifact::ArtifactFile file = artifact::ArtifactFile::Open(artifact_path);
   if (console::json_enabled())
     console::field("payload_sha256", artifact::digest_hex(file.header().payload_sha256));
+  if (file.header().native_g32) {
+    return run_generation_g32(std::move(file), prompt, new_token_count,
+                              output_path, logits_output_path, settings, qdq_mask_path);
+  }
 
-  validate_cuda_device();
+  require_sm120(validate_cuda_device(), "Gemma 4 31B SM120 backend");
   std::size_t free_before = 0;
   std::size_t total = 0;
   check_cuda(cudaMemGetInfo(&free_before, &total),
@@ -1153,8 +1284,18 @@ int run_caption(const std::string& artifact_path,
   artifact::ArtifactFile file = artifact::ArtifactFile::Open(artifact_path);
   if (console::json_enabled())
     console::field("payload_sha256", artifact::digest_hex(file.header().payload_sha256));
+  if (file.header().native_g32) {
+    auto prepared = std::make_shared<runtime::ImageInput>();
+    prepared->pixels = std::move(pixels);
+    prepared->positions = std::move(positions);
+    prepared->padded_patch_rows = padded_patch_rows;
+    prepared->begin = image.begin;
+    prepared->end = image.end;
+    return run_generation_g32(std::move(file), prompt, max_new_token_count,
+                              output_path, logits_output_path, settings, "", std::move(prepared));
+  }
 
-  validate_cuda_device();
+  require_sm120(validate_cuda_device(), "Gemma 4 31B SM120 backend");
   std::size_t free_before = 0;
   std::size_t total = 0;
   check_cuda(cudaMemGetInfo(&free_before, &total),
@@ -1250,7 +1391,7 @@ int run_replay_rollout(const std::string& artifact_path,
   else file.emplace(artifact::ArtifactFile::Open(artifact_path));
   const auto mask26 = !is_26b || qdq_mask_path.empty() ? gemma4_26b_a4b::QdqMask{} : gemma4_26b_a4b::QdqMask::Load(qdq_mask_path);
   if (is_26b) mask26.validate(*file26);
-  const auto mask = is_26b || qdq_mask_path.empty() ? qdq::Mask{} : qdq::Mask::Load(qdq_mask_path);
+  const auto mask = is_26b ? qdq::Mask{} : qdq_mask_path.empty() ? qdq::Mask(file->layout()) : qdq::Mask::Load(qdq_mask_path, file->layout());
   validate_cuda_device();
   console::section("Recorded-token replay");
   if (console::json_enabled())
@@ -1546,13 +1687,15 @@ int run_generate_batch(const std::string& artifact_path, const std::string& requ
   if (mtp_depth > mtp_target::kMaxDepth ||
       (mtp_depth && std::uint64_t(limits.capacity) * (mtp_depth + 1) > mtp_target::kMaxVerifierRows))
     fail("batch MTP", "batch size times (depth + 1) exceeds the verifier row limit");
+  const auto geometry = is_26b ? gemma4_26b_a4b::sm120::kCacheGeometry
+      : sm120::cache_geometry(artifact::ArtifactFile::Open(artifact_path).layout());
   const auto staging_bytes = mtp_depth
       ? limits.capacity * (is_26b ? gemma4_26b_a4b::sm120::mtp_staging_bytes(mtp_depth + 1)
-                                  : mtp_target::Verifier::staging_bytes(mtp_depth + 1)) : 0;
-  const auto config = is_26b
-      ? kv_cache::compact_pool_config(gemma4_26b_a4b::sm120::kCacheGeometry, limits.kv_bytes, 0, limits.index_bytes, limits.local_kv_format, limits.global_kv_format)
-      : sm120::compact_pool_config(limits.kv_bytes, 0, limits.index_bytes, limits.local_kv_format, limits.global_kv_format);
-  const auto hidden_bytes = (limits.kv_bytes / config.local_ring_bytes) *
+                                  : mtp_target::Verifier::staging_bytes(
+                                        mtp_depth + 1, geometry.local_layers(), geometry.global_layers())) : 0;
+  const auto config = kv_cache::compact_pool_config(geometry, limits.kv_bytes, 0,
+      limits.index_bytes, limits.local_kv_format, limits.global_kv_format);
+  const auto hidden_bytes = (is_26b ? limits.kv_bytes / config.local_ring_bytes : sm120::hidden_slot_capacity(config)) *
       (is_26b ? gemma4_26b_a4b::kHiddenSize : model::kHiddenSize) * sizeof(BFloat16);
   if (!hidden_bytes || staging_bytes >= limits.kv_bytes || hidden_bytes >= limits.kv_bytes - staging_bytes)
     fail("batch configuration", "staging exceeds GPU KV budget");
@@ -1564,7 +1707,7 @@ int run_generate_batch(const std::string& artifact_path, const std::string& requ
     fail("batch output directory", "directory must be new");
   const std::filesystem::path output(output_directory);
   BatchSignalScope signals;
-  validate_cuda_device();
+  const int device_sm = validate_cuda_device();
   console::section("Batch generation");
   if (console::json_enabled())
     console::field("batch_mode", "offline_compact_global");
@@ -1578,6 +1721,7 @@ int run_generate_batch(const std::string& artifact_path, const std::string& requ
   std::unique_ptr<WeightArena> weights;
   std::unique_ptr<runtime::ExecutionBackend> backend;
   if (is_26b) {
+    require_sm120(device_sm, "Gemma 4 26B-A4B");
     auto file = gemma4_26b_a4b::ArtifactFile::Open(artifact_path);
     if (console::json_enabled()) {
       console::field("payload_sha256", artifact::digest_hex(file.payload_hash()));
@@ -1585,14 +1729,26 @@ int run_generate_batch(const std::string& artifact_path, const std::string& requ
     backend = gemma4_26b_a4b::sm120::make_runtime_backend(std::move(file), limits, activation_policy, assistant_path, vision_path, qdq_mask_path);
   } else {
     auto file = artifact::ArtifactFile::Open(artifact_path);
-    const auto mask = qdq_mask_path.empty() ? qdq::Mask{} : qdq::Mask::Load(qdq_mask_path);
-    if (console::json_enabled()) {
-      console::field("payload_sha256", artifact::digest_hex(file.header().payload_sha256));
-      console::field("weight_qdq_mask_sha256", mask.has_source() ? artifact::digest_hex(mask.source_sha256()) : "disabled");
+    if (file.header().native_g32) {
+      if (!qdq_mask_path.empty()) fail("batch", "G32 backend does not support --qdq-mask");
+      if (console::json_enabled()) {
+        console::field("payload_sha256", artifact::digest_hex(file.header().payload_sha256));
+        console::field("weight_qdq_mask_sha256", "disabled");
+      }
+      backend = gemma4_31b::g32::make_runtime_backend(
+          std::move(file), limits, mtp_depth ? assistant_path : "", vision_path);
+      console::field("weight_load_seconds", seconds_since(load_begin));
+    } else {
+      require_sm120(device_sm, "Gemma 4 31B SM120 backend");
+      const auto mask = qdq_mask_path.empty() ? qdq::Mask(file.layout()) : qdq::Mask::Load(qdq_mask_path, file.layout());
+      if (console::json_enabled()) {
+        console::field("payload_sha256", artifact::digest_hex(file.header().payload_sha256));
+        console::field("weight_qdq_mask_sha256", mask.has_source() ? artifact::digest_hex(mask.source_sha256()) : "disabled");
+      }
+      weights = std::make_unique<WeightArena>(file, mask, mtp_depth ? assistant_path : "", vision_path);
+      backend = sm120::make_runtime_backend(*weights, limits, activation_policy);
+      console::field("weight_load_seconds", seconds_since(load_begin));
     }
-    weights = std::make_unique<WeightArena>(file, mask, mtp_depth ? assistant_path : "", vision_path);
-    backend = sm120::make_runtime_backend(*weights, limits, activation_policy);
-    console::field("weight_load_seconds", seconds_since(load_begin));
   }
   BatchLogitWriter writer;
   struct Capture { std::unique_ptr<std::ofstream> output; std::future<void> pending; };
@@ -1688,7 +1844,8 @@ int run_generate_batch(const std::string& artifact_path, const std::string& requ
 }
 
 BatchLimits live_batch_limits(std::uint32_t max_batch, const RuntimeSettings& settings,
-                              std::size_t max_connections, ModelKind selected_model) {
+                              std::size_t max_connections, ModelKind selected_model,
+                              const kv_cache::CompactGeometry& geometry) {
   const auto kv_cache_gpu_mib = settings.kv_cache_gpu_mib;
   const auto mtp_depth = settings.mtp_depth;
   if (!max_connections || max_connections > 256 || !max_batch || max_batch > std::min<std::size_t>(max_connections, kMaxBatchRows) ||
@@ -1723,13 +1880,13 @@ BatchLimits live_batch_limits(std::uint32_t max_batch, const RuntimeSettings& se
   limits.max_requests = max_connections;
   limits.sampled = limits.captures = limits.live = true;
   const bool is_26b = selected_model == ModelKind::gemma4_26b_a4b;
-  const auto config = is_26b
-      ? kv_cache::compact_pool_config(gemma4_26b_a4b::sm120::kCacheGeometry, limits.kv_bytes, 0, limits.index_bytes, limits.local_kv_format, limits.global_kv_format)
-      : sm120::compact_pool_config(limits.kv_bytes, 0, limits.index_bytes, limits.local_kv_format, limits.global_kv_format);
+  const auto config = kv_cache::compact_pool_config(geometry, limits.kv_bytes, 0,
+      limits.index_bytes, limits.local_kv_format, limits.global_kv_format);
   const auto staging = mtp_depth ? max_batch * (is_26b
       ? gemma4_26b_a4b::sm120::mtp_staging_bytes(mtp_depth + 1)
-      : mtp_target::Verifier::staging_bytes(mtp_depth + 1)) : 0;
-  const auto hidden = (limits.kv_bytes / config.local_ring_bytes) *
+      : mtp_target::Verifier::staging_bytes(
+            mtp_depth + 1, geometry.local_layers(), geometry.global_layers())) : 0;
+  const auto hidden = (is_26b ? limits.kv_bytes / config.local_ring_bytes : sm120::hidden_slot_capacity(config)) *
       (is_26b ? gemma4_26b_a4b::kHiddenSize : model::kHiddenSize) * sizeof(BFloat16);
   if (staging >= limits.kv_bytes || hidden >= limits.kv_bytes - staging ||
       limits.kv_bytes - staging - hidden < config.local_ring_bytes + config.page_table_bytes + config.global_page_bytes)
@@ -1750,9 +1907,13 @@ int run_http_server(const std::string& model_directory, std::uint32_t max_batch,
   const auto selected_model = serving_model(model_directory);
   const bool is_26b = selected_model == ModelKind::gemma4_26b_a4b;
   resolve_prefill_caps(selected_model, settings.prefill_chunk_tokens, settings.prefill_batch_tokens);
-  auto limits = live_batch_limits(max_batch, settings, http_settings.max_connections, selected_model);
-  limits.captures = false;
-  limits.logprobs = true;
+  if (!settings.vision_path.empty() &&
+      settings.prefill_batch_tokens < settings.image_max_soft_tokens) {
+    fail("HTTP server",
+         "--prefill-batch-tokens (" + std::to_string(settings.prefill_batch_tokens) +
+         ") must be >= --image-max-soft-tokens (" +
+         std::to_string(settings.image_max_soft_tokens) + ") when --vision is enabled");
+  }
   console::section("GeWell - HTTP inference server");
   console::field("server_model", http_settings.model);
   BatchSignalScope signals;
@@ -1760,6 +1921,11 @@ int run_http_server(const std::string& model_directory, std::uint32_t max_batch,
   std::optional<gemma4_26b_a4b::ServingAssets> assets26;
   if (is_26b) assets26.emplace(gemma4_26b_a4b::ServingAssets::Open(model_directory));
   else assets31.emplace(gemma4_31b::ServingAssets::Open(model_directory));
+  const auto geometry = is_26b ? gemma4_26b_a4b::sm120::kCacheGeometry
+      : sm120::cache_geometry(assets31->weights.layout());
+  auto limits = live_batch_limits(max_batch, settings, http_settings.max_connections, selected_model, geometry);
+  limits.captures = false;
+  limits.logprobs = true;
   auto& tokenizer = is_26b ? assets26->tokenizer : assets31->tokenizer;
   const auto payload_hash = is_26b ? assets26->weights.payload_hash() : assets31->weights.header().payload_sha256;
   http::ImageSupport images;
@@ -1785,14 +1951,22 @@ int run_http_server(const std::string& model_directory, std::uint32_t max_batch,
     };
   }
   http::Server transport(tokenizer, http_settings, settings.mtp_depth + 1, std::move(images));
-  validate_cuda_device();
+  const int device_sm = validate_cuda_device();
   const auto load_begin = std::chrono::steady_clock::now();
   std::unique_ptr<WeightArena> weights;
   std::unique_ptr<runtime::ExecutionBackend> backend;
   if (is_26b) {
+    require_sm120(device_sm, "Gemma 4 26B-A4B");
     backend = gemma4_26b_a4b::sm120::make_runtime_backend(std::move(assets26->weights), limits, settings.nvfp4_activation_policy, settings.assistant_path, settings.vision_path, qdq_mask_path);
+  } else if (assets31->weights.header().native_g32) {
+    if (!qdq_mask_path.empty()) fail("serve", "G32 backend does not support --qdq-mask");
+    backend = gemma4_31b::g32::make_runtime_backend(
+        std::move(assets31->weights), limits,
+        settings.mtp_depth ? settings.assistant_path : "", settings.vision_path);
+    console::field("weight_load_seconds", seconds_since(load_begin));
   } else {
-    const auto mask = qdq_mask_path.empty() ? qdq::Mask{} : qdq::Mask::Load(qdq_mask_path);
+    require_sm120(device_sm, "Gemma 4 31B SM120 backend");
+    const auto mask = qdq_mask_path.empty() ? qdq::Mask(assets31->weights.layout()) : qdq::Mask::Load(qdq_mask_path, assets31->weights.layout());
     weights = std::make_unique<WeightArena>(assets31->weights, mask,
         settings.mtp_depth ? settings.assistant_path : "", settings.vision_path);
     backend = sm120::make_runtime_backend(*weights, limits, settings.nvfp4_activation_policy);

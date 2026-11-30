@@ -74,7 +74,7 @@ def test_bf16_conversion_and_plan_use_defaults_without_gpu(tmp_path, native_sour
     mask = tmp_path / "target.mask"
     mask.write_text("0 gate_proj nvfp4_w4a4\n0 up_proj fp8_w8a8\n")
     output = tmp_path / "output"
-    with patch.object(bf16, "expected_tensor_specs", return_value=specs()):
+    with patch.object(convert, "source_specs", return_value=specs()):
         assert convert.main(["--artifact" if native_source else "--snapshot", str(source),
                              "--mask", str(mask), "--output", str(output), "--plan"]) == 0
     plan = json.loads(capsys.readouterr().out)

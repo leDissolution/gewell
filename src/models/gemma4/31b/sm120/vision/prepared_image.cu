@@ -12,8 +12,13 @@ void reserve(std::unique_ptr<DeviceAllocation>& buffer, std::size_t bytes) {
 }
 
 PreparedImage::PreparedImage(const WeightArena& weights)
-    : tower_(vision_engine::Model::gemma4_31b, {weights.pointer(model::kVisionPatchProjectionPhysicalId),
-              vision_executor::vision_weight_slice_bytes(vision_engine::Model::gemma4_31b)}, 1) {}
+    : PreparedImage({weights.pointer(weights.layout().vision_begin()),
+                     weights.vision_bytes(),
+                     weights.vision_is_w8() ? vision_executor::WeightFormat::w8_h128
+                                            : vision_executor::WeightFormat::bf16}) {}
+
+PreparedImage::PreparedImage(vision_executor::VisionWeightSlice weights)
+    : tower_(vision_engine::Model::gemma4_31b, weights, 1) {}
 
 void PreparedImage::prepare(const std::vector<std::uint8_t>& pixels,
     const std::vector<std::uint8_t>& positions, std::uint32_t padded_patch_rows,

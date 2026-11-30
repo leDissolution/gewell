@@ -257,7 +257,8 @@ void print_artifact_metadata(const artifact::ArtifactFile& file,
   const artifact::Header& header = file.header();
   console::section("Artifact");
   console::field("artifact", file.path());
-  console::field("weight_format", header.native_mixed ? "gemma4-31b-mixed-v2" : header.native_nvfp4
+  console::field("weight_format", header.native_g32 ? "gemma4-31b-g32-v1" :
+                     header.native_mixed ? "gemma4-31b-mixed-v2" : header.native_nvfp4
                      ? "gemma4-31b-nvfp4-w4a4-v2" : "gemma4-31b-bf16-v4");
   console::field("validation", validation);
   console::field("physical_tensors", header.physical_tensor_count);
@@ -456,17 +457,24 @@ int load_artifact(const std::string& path) {
     copied += chunk;
   }
 
-  std::array<const void*, model::kLogicalTensorCount> tensor_pointers{};
+  const std::size_t pointer_count = std::max<std::size_t>(
+      file.layout().logical_tensor_count(), file.entries().size());
+  std::vector<const void*> tensor_pointers(pointer_count, nullptr);
   for (const artifact::TensorEntry& entry : file.entries()) {
     const std::uint64_t arena_offset =
         entry.file_offset - file.header().data_offset;
     tensor_pointers[entry.physical_id] = destination + arena_offset;
   }
-  tensor_pointers[model::kLmHeadLogicalId] =
+  const bool lm_head_tied = !file.header().native_g32;
+  tensor_pointers[file.header().lm_head_logical_id] =
       tensor_pointers[file.header().lm_head_target_id];
-  if (tensor_pointers[model::kLmHeadLogicalId] !=
-      tensor_pointers[model::kEmbeddingPhysicalId]) {
-    throw std::runtime_error("lm_head device pointer is not tied to embedding");
+  if (lm_head_tied) {
+    if (tensor_pointers[file.header().lm_head_logical_id] !=
+        tensor_pointers[model::kEmbeddingPhysicalId]) {
+      throw std::runtime_error("lm_head device pointer is not tied to embedding");
+    }
+  } else if (tensor_pointers[file.header().lm_head_logical_id] == nullptr) {
+    throw std::runtime_error("quantized lm_head device pointer is missing");
   }
 
   std::size_t free_after = 0;
@@ -488,7 +496,7 @@ int load_artifact(const std::string& path) {
   console::field("device_arena_address_mod_4096", (reinterpret_cast<std::uintptr_t>(arena.data()) %
                 model::kStorageAlignment));
   console::field("device_free_delta_bytes", free_before - free_after);
-  console::field("lm_head_pointer_tied", true);
+  console::field("lm_head_pointer_tied", lm_head_tied);
 
   arena.FreeChecked();
   std::size_t free_after_release = 0;
@@ -524,8 +532,8 @@ Options
   --version                          Print the version and exit
   --log-format human|json             Readable console (default) or JSON Lines;
                                      accepted before or after the command
-  --assistant PATH                   Original assistant model.safetensors; loaded only for positive MTP depth
-  --vision PATH                      Extracted vision + projector safetensors; omission disables image input
+  --assistant PATH                   Assistant model.safetensors (BF16 or H256 W8); loaded only for positive MTP depth
+  --vision PATH                      Extracted vision + projector safetensors (BF16 or H128 W8); omission disables image input
   --mtp-depth N                      Maximum proposal depth, 0..4095 (default 0 disables MTP);
                                      warns and falls back to 0 without --assistant
   --mtp-min-depth N                  Minimum adaptive proposal depth (default 0, <= --mtp-depth)

@@ -68,7 +68,7 @@ struct CommitFixture {
   unsigned base, source_rows, capacity_rows, accepted, global_capacity, page_count;
   bool paged;
   Device staging, local, global, page_offsets;
-  target::Caches caches{};
+  target::Caches caches = target::Caches(m::kLayerCount);
   std::vector<std::uint64_t> offsets;
   static constexpr std::size_t kLocalKindElements = 16 * 1024 * 256;
   static constexpr std::size_t kGlobalLayerPageElements = 4 * 256 * 640;
@@ -157,7 +157,8 @@ struct DifferentialCommitFixture {
   bool paged;
   Device staging, serial_local, batch_local, serial_global, batch_global,
       page_offsets;
-  target::Caches serial_caches{}, batch_caches{};
+  target::Caches serial_caches = target::Caches(m::kLayerCount),
+                 batch_caches = target::Caches(m::kLayerCount);
   std::vector<std::uint64_t> offsets;
 
   DifferentialCommitFixture(unsigned b, unsigned source, unsigned capacity,
@@ -303,10 +304,9 @@ void commit_geometry(unsigned base, unsigned source, unsigned capacity, unsigned
 
 void projection_representations() {
   Device placeholder(256);
-  target::Weights bf16{};
-  bf16.fill(placeholder.get<BF16>());
-  gewell::fp8::Weights fp8{};
-  gewell::nvfp4::Weights nvfp4{};
+  target::Weights bf16(m::kLogicalTensorCount, placeholder.get<BF16>());
+  gewell::fp8::Weights fp8(gewell::gemma4_31b::kLogicalTensorCount);
+  gewell::nvfp4::Weights nvfp4(gewell::gemma4_31b::kLogicalTensorCount);
   std::size_t first_fp8 = 0, mixed_mlp = 0;
   for (std::size_t i = 0; i < m::kTextPhysicalTensorCount; ++i) {
     const auto role = m::kPhysicalTensors[i].role;
@@ -406,7 +406,7 @@ void real_weight_causality(const char* path) {
   for (std::size_t offset = 0; offset < weight_bytes; offset += chunk)
     check(cudaMemcpy(weights.get<unsigned char>() + offset, artifact.payload_data() + offset,
                      std::min(chunk, weight_bytes - offset), cudaMemcpyHostToDevice));
-  target::Weights w{};
+  target::Weights w(m::kLogicalTensorCount, nullptr);
   for (unsigned i = 0; i < m::kTextPhysicalTensorCount; ++i)
     w[i] = weights.get<BF16>(artifact.entries()[i].file_offset - artifact.header().data_offset);
   w[m::kLmHeadLogicalId] = w[0];
@@ -421,7 +421,7 @@ void real_weight_causality(const char* path) {
     Device tokens(rows * sizeof(std::uint32_t));
     fill(local, 0x3c00); fill(global, 0x3b00);
     const auto original_local = local.host(), original_global = global.host();
-    target::Caches caches{};
+    target::Caches caches = target::Caches(m::kLayerCount);
     for (unsigned i = 0; i < 60; ++i) {
       if (m::is_global_layer(i)) {
         caches[i].key = global.get<BF16>(); caches[i].capacity = base + rows;

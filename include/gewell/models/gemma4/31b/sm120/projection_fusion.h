@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gewell/models/gemma4/31b/model.h"
+#include "gewell/models/gemma4/31b/layout.h"
 #include <cuda_bf16.h>
 #include <array>
 #include <cstdint>
@@ -20,11 +20,12 @@ inline bool adjacent(const __nv_bfloat16* first, const __nv_bfloat16* second,
 
 // BF16 artifact matrices are consecutive row-major output-channel slices.
 // Mixed storage and separately allocated caller weights use separate GEMMs.
+template<class Weights>
 inline const __nv_bfloat16* qkv_weight(
-    const std::array<const __nv_bfloat16*, kLogicalTensorCount>& weights,
-    std::uint32_t layer) {
-  const auto q = 2 + 14 * layer - layer / 6;
-  const bool global = is_global_layer(layer);
+    const Weights& weights, std::uint32_t layer,
+    const Layout& layout = standard_layout()) {
+  const auto q = layout.weights().at(layer).q_proj;
+  const bool global = layout.is_global(layer);
   if (!adjacent(weights[q], weights[q + 1],
                 std::size_t(global ? 16'384 : 8'192) * kHiddenSize) ||
       (!global && !adjacent(weights[q + 1], weights[q + 2],

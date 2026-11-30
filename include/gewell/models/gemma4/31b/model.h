@@ -122,6 +122,7 @@ enum class TensorRole : std::uint8_t {
   assistant_final_norm,
   assistant_pre_projection,
   assistant_post_projection,
+  lm_head,
 };
 
 enum class LogicalTensorRole : std::uint8_t {

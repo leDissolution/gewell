@@ -173,7 +173,7 @@ class Fp8ConversionTests(unittest.TestCase):
             directory = Path(temporary)
             source = fixture(directory, mixed=False, ancestry="nvidia")
             scales = {tiny_specs()[1].name: .125}
-            with patch.object(bf16, "expected_tensor_specs", return_value=tiny_specs()), \
+            with patch.object(converter, "source_specs", return_value=tiny_specs()), \
                  patch.object(converter, "read_serving_assets", return_value={}), \
                  patch.object(converter, "publish_serving_assets", return_value={}), \
                  patch.object(bf16, "CHUNK_BYTES", 16):

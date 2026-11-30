@@ -32,6 +32,7 @@ constexpr std::size_t kHeaderHashOffset = 296;
 constexpr std::uint32_t kScalarTypeBf16Le = 1;
 constexpr std::uint32_t kLayoutCOrder = 1;
 constexpr std::uint32_t kTargetSm120a = 1;
+constexpr std::uint32_t kTargetSm86OrSm120 = 2;
 
 
 static_assert(static_cast<std::uint16_t>(model::TensorRole::embedding) == 0);
@@ -208,7 +209,7 @@ ArtifactFile::ArtifactFile(ArtifactFile&& other) noexcept
       mapping_(std::exchange(other.mapping_, nullptr)),
       mapping_bytes_(std::exchange(other.mapping_bytes_, 0)),
       header_(other.header_),
-      entries_(other.entries_) {}
+      entries_(std::move(other.entries_)), layout_(std::move(other.layout_)) {}
 
 ArtifactFile& ArtifactFile::operator=(ArtifactFile&& other) noexcept {
   if (this != &other) {
@@ -218,7 +219,8 @@ ArtifactFile& ArtifactFile::operator=(ArtifactFile&& other) noexcept {
     mapping_ = std::exchange(other.mapping_, nullptr);
     mapping_bytes_ = std::exchange(other.mapping_bytes_, 0);
     header_ = other.header_;
-    entries_ = other.entries_;
+    entries_ = std::move(other.entries_);
+    layout_ = std::move(other.layout_);
   }
   return *this;
 }
@@ -251,16 +253,14 @@ ArtifactFile ArtifactFile::Open(const std::string& path) {
     ::close(descriptor);
     fail("artifact is not a regular file: " + path);
   }
-  if (status.st_size < static_cast<off_t>(kDataOffset) ||
-      static_cast<std::uint64_t>(status.st_size) > kFileBytes) {
+  if (status.st_size < static_cast<off_t>(kHeaderBytes) ||
+      static_cast<std::uint64_t>(status.st_size) > std::numeric_limits<std::size_t>::max()) {
     const std::uint64_t actual =
         status.st_size < 0 ? 0 : static_cast<std::uint64_t>(status.st_size);
     ::close(descriptor);
     fail("artifact file size mismatch: got " + std::to_string(actual) +
          ", outside supported artifact bounds");
   }
-  require(kFileBytes <= std::numeric_limits<std::size_t>::max(),
-          "artifact does not fit this process address space");
   const std::size_t mapping_bytes = static_cast<std::size_t>(status.st_size);
   void* mapping =
       ::mmap(nullptr, mapping_bytes, PROT_READ, MAP_PRIVATE, descriptor, 0);
@@ -277,7 +277,7 @@ ArtifactFile ArtifactFile::Open(const std::string& path) {
 }
 
 void ArtifactFile::ValidateMetadata() {
-  require(mapping_ != nullptr && mapping_bytes_ >= kDataOffset,
+  require(mapping_ != nullptr && mapping_bytes_ >= kHeaderBytes,
           "artifact mapping is invalid");
   const std::uint8_t* raw = mapping_;
   static constexpr std::array<std::uint8_t, 8> magic{{
@@ -289,12 +289,17 @@ void ArtifactFile::ValidateMetadata() {
   static constexpr std::array<std::uint8_t, 8> mixed_magic{{
       'G', 'E', 'W', 'M', 'I', 'X', '1', 0,
   }};
+  static constexpr std::array<std::uint8_t, 8> g32_magic{{
+      'G', 'E', 'W', 'G', '3', '2', 0, 0,
+  }};
   header_.native_nvfp4 = std::equal(nvfp4_magic.begin(), nvfp4_magic.end(), raw);
   header_.native_mixed = std::equal(mixed_magic.begin(), mixed_magic.end(), raw);
-  const bool native_profile = header_.native_nvfp4 || header_.native_mixed;
+  header_.native_g32 = std::equal(g32_magic.begin(), g32_magic.end(), raw);
+  const bool native_profile = header_.native_nvfp4 || header_.native_mixed || header_.native_g32;
   require(native_profile || std::equal(magic.begin(), magic.end(), raw), "wrong magic");
   header_.format_version = read_u32_le(raw + 8);
-  require(header_.format_version == (header_.native_mixed ? kMixedFormatVersion :
+  require(header_.format_version == (header_.native_g32 ? kG32FormatVersion :
+                                     header_.native_mixed ? kMixedFormatVersion :
                                      header_.native_nvfp4 ? kNvfp4FormatVersion : kFormatVersion),
           "wrong format version");
   require(read_u32_le(raw + 12) == kHeaderBytes, "wrong header bytes");
@@ -303,16 +308,24 @@ void ArtifactFile::ValidateMetadata() {
   header_.physical_tensor_count = read_u32_le(raw + 20);
   header_.logical_tensor_count = read_u32_le(raw + 24);
   header_.alias_count = read_u32_le(raw + 28);
-  require(header_.physical_tensor_count == model::kTextPhysicalTensorCount,
+  require(header_.physical_tensor_count >= (header_.native_g32 ? 16U : 15U) &&
+              header_.physical_tensor_count <= 65130,
           "wrong physical tensor count");
-  require(header_.logical_tensor_count == model::kTextPhysicalTensorCount + 1,
-          "wrong logical tensor count");
-  require(header_.alias_count == 1, "wrong alias count");
+  if (header_.native_g32) {
+    require(header_.logical_tensor_count == header_.physical_tensor_count,
+            "wrong logical tensor count");
+    require(header_.alias_count == 0, "wrong alias count");
+  } else {
+    require(header_.logical_tensor_count == header_.physical_tensor_count + 1,
+            "wrong logical tensor count");
+    require(header_.alias_count == 1, "wrong alias count");
+  }
   require(read_u32_le(raw + 32) == model::kStorageAlignment,
           "wrong alignment");
   require(read_u32_le(raw + 36) == kScalarTypeBf16Le, "wrong scalar type");
   require(read_u32_le(raw + 40) == kLayoutCOrder, "wrong layout");
-  require(read_u32_le(raw + 44) == kTargetSm120a, "wrong target");
+  require(read_u32_le(raw + 44) == (header_.native_g32 ? kTargetSm86OrSm120 : kTargetSm120a),
+          "wrong target");
   require(read_u64_le(raw + 48) == kEntriesOffset, "wrong entries offset");
 
   header_.data_offset = read_u64_le(raw + 56);
@@ -321,17 +334,22 @@ void ArtifactFile::ValidateMetadata() {
   header_.file_bytes = read_u64_le(raw + 80);
   header_.lm_head_logical_id = read_u32_le(raw + 88);
   header_.lm_head_target_id = read_u32_le(raw + 92);
-  require(header_.data_offset == kDataOffset, "wrong data offset");
-  if (!native_profile) {
-    require(header_.logical_data_bytes == kLogicalDataBytes, "wrong logical data byte count");
-    require(header_.payload_bytes == kPayloadBytes, "wrong payload byte count");
-    require(header_.file_bytes == kFileBytes, "wrong declared file size");
+  require(header_.data_offset == model::align_up(kHeaderBytes +
+              std::uint64_t(header_.physical_tensor_count) * kEntryBytes, model::kStorageAlignment),
+          "wrong data offset");
+  require(header_.file_bytes == mapping_bytes_ && header_.data_offset <= mapping_bytes_,
+          "artifact file size mismatch");
+  if (header_.native_g32) {
+    require(header_.lm_head_target_id == header_.physical_tensor_count - 1 &&
+                header_.lm_head_logical_id == header_.lm_head_target_id,
+            "wrong g32 lm_head id");
+  } else {
+    require(header_.lm_head_logical_id == header_.physical_tensor_count +
+                model::kVisionPhysicalTensorCount + model::kAssistantPhysicalTensorCount,
+            "wrong lm_head logical id");
+    require(header_.lm_head_target_id == model::kEmbeddingPhysicalId,
+            "wrong lm_head target id");
   }
-  require(header_.file_bytes == mapping_bytes_, "artifact file size mismatch");
-  require(header_.lm_head_logical_id == model::kLmHeadLogicalId,
-          "wrong lm_head logical id");
-  require(header_.lm_head_target_id == model::kEmbeddingPhysicalId,
-          "wrong lm_head target id");
   header_.config_sha256 = read_digest(raw + 168);
   header_.source_index_sha256 = read_digest(raw + 200);
   header_.entry_table_sha256 = read_digest(raw + 232);
@@ -350,7 +368,7 @@ void ArtifactFile::ValidateMetadata() {
           "header SHA-256 mismatch");
 
   const std::uint64_t table_bytes =
-      model::kTextPhysicalTensorCount * kEntryBytes;
+      header_.physical_tensor_count * kEntryBytes;
   require(checked_add(kEntriesOffset, table_bytes, "tensor table") <=
               header_.data_offset,
           "data offset precedes tensor table");
@@ -363,6 +381,23 @@ void ArtifactFile::ValidateMetadata() {
   require(all_zero(table + table_bytes, static_cast<std::size_t>(index_padding)),
           "index padding is nonzero");
 
+  std::vector<model::AttentionKind> kinds;
+  const std::size_t trailing_count = header_.native_g32 ? 2 : 1;
+  std::size_t tensor = 1;
+  while (tensor + trailing_count < header_.physical_tensor_count) {
+    const auto* query = table + (tensor + 1) * kEntryBytes;
+    const auto rows = read_u32_le(query + 8);
+    require(rows == model::kQueryHeadCount * model::kLocalHeadSize ||
+                rows == model::kQueryHeadCount * model::kGlobalHeadSize,
+            "unsupported dense Gemma query shape");
+    const bool global = rows == model::kQueryHeadCount * model::kGlobalHeadSize;
+    kinds.push_back(global ? model::AttentionKind::global : model::AttentionKind::local);
+    tensor += global ? 13 : 14;
+  }
+  require(tensor + trailing_count == header_.physical_tensor_count, "incomplete dense Gemma layer");
+  layout_ = model::Layout(std::move(kinds));
+  entries_.resize(header_.physical_tensor_count);
+
   std::uint64_t cursor = header_.data_offset;
   std::uint64_t logical_bytes = 0;
   std::uint64_t payload_bytes = 0;
@@ -372,14 +407,21 @@ void ArtifactFile::ValidateMetadata() {
     entry.physical_id = read_u16_le(encoded);
     entry.layer = read_i16_le(encoded + 2);
     const std::uint16_t role = read_u16_le(encoded + 4);
-    require(role <=
-                static_cast<std::uint16_t>(model::TensorRole::assistant_post_projection),
+    require(role <= static_cast<std::uint16_t>(model::TensorRole::lm_head),
             "entry " + std::to_string(index) + " is malformed");
     entry.role = static_cast<model::TensorRole>(role);
     entry.rank = encoded[6];
-    require(encoded[7] <= (header_.native_mixed ? 2 : header_.native_nvfp4 ? 1 : 0),
-            "entry " + std::to_string(index) + " has unsupported storage type");
-    entry.storage_type = static_cast<StorageType>(encoded[7]);
+    const std::uint8_t raw_storage = encoded[7];
+    if (header_.native_g32) {
+      require(raw_storage == static_cast<std::uint8_t>(StorageType::bf16) ||
+                  raw_storage == static_cast<std::uint8_t>(StorageType::int4_g32_u8) ||
+                  raw_storage == static_cast<std::uint8_t>(StorageType::int8_row_fp32),
+              "entry " + std::to_string(index) + " has unsupported g32 storage type");
+    } else {
+      require(raw_storage <= (header_.native_mixed ? 2 : header_.native_nvfp4 ? 1 : 0),
+              "entry " + std::to_string(index) + " has unsupported storage type");
+    }
+    entry.storage_type = static_cast<StorageType>(raw_storage);
     entry.dim0 = read_u32_le(encoded + 8);
     entry.dim1 = read_u32_le(encoded + 12);
     entry.dim2 = read_u32_le(encoded + 16);
@@ -390,35 +432,82 @@ void ArtifactFile::ValidateMetadata() {
             "entry " + std::to_string(index) +
                 " reserved tail is nonzero");
 
-    const model::TensorSpec& spec = model::kPhysicalTensors[index];
+    const bool is_g32_head = header_.native_g32 && index == layout_.text_tensor_count();
     require(entry.physical_id == index, tensor_label(index, "id"));
-    require(entry.layer == spec.layer, tensor_label(index, "layer"));
-    require(entry.role == spec.role, tensor_label(index, "role"));
-    require(entry.rank == spec.shape.rank, tensor_label(index, "rank"));
-    require(entry.dim0 == spec.shape.dimensions[0],
-            tensor_label(index, "dim0"));
-    require(entry.dim1 == spec.shape.dimensions[1],
-            tensor_label(index, "dim1"));
-    require(entry.dim2 == spec.shape.dimensions[2],
-            tensor_label(index, "dim2"));
     require(entry.file_offset == cursor, tensor_label(index, "offset"));
-    const bool nvfp4 = entry.storage_type == StorageType::nvfp4_w4a4;
-    const bool fp8 = entry.storage_type == StorageType::fp8_w8a8;
-    const bool native = nvfp4 || fp8;
-    const bool mlp_role = entry.role == model::TensorRole::gate_proj ||
-                        entry.role == model::TensorRole::up_proj ||
-                        entry.role == model::TensorRole::down_proj;
-    require(!native || mlp_role || entry.role == model::TensorRole::q_proj ||
-                entry.role == model::TensorRole::k_proj || entry.role == model::TensorRole::v_proj ||
-                entry.role == model::TensorRole::o_proj, tensor_label(index, "native projection role"));
-    require(!native || (entry.layer >= 0 && entry.rank == 2 && entry.dim0 > 0 &&
-                        entry.dim1 > 0 && (!nvfp4 || entry.dim1 % 16 == 0)),
-            tensor_label(index, "packed dimensions"));
-    const auto packed_bytes = nvfp4 ? nvfp4_packed_bytes(entry.dim0, entry.dim1) :
-                              fp8 ? fp8_packed_bytes(entry.dim0, entry.dim1) : 0;
-    const auto scale_bytes = nvfp4 ? nvfp4_scale_bytes(entry.dim0, entry.dim1) : 0;
-    require(entry.byte_length == (native ? packed_bytes + scale_bytes + 8 : spec.byte_count()),
-            tensor_label(index, "byte length"));
+    if (is_g32_head) {
+      require(entry.layer == model::kNoLayer, tensor_label(index, "layer"));
+      require(entry.role == model::TensorRole::lm_head, tensor_label(index, "role"));
+      require(entry.rank == 2, tensor_label(index, "rank"));
+      require(entry.dim0 == model::kVocabSize, tensor_label(index, "dim0"));
+      require(entry.dim1 == model::kHiddenSize, tensor_label(index, "dim1"));
+      require(entry.dim2 == 0, tensor_label(index, "dim2"));
+      require(entry.storage_type == StorageType::int4_g32_u8, tensor_label(index, "storage type"));
+      require(entry.byte_length == g32_u8_total_bytes(entry.dim0, entry.dim1),
+              tensor_label(index, "byte length"));
+    } else {
+      const model::TensorSpec& spec = layout_.specs()[index];
+      require(entry.layer == spec.layer, tensor_label(index, "layer"));
+      require(entry.role == spec.role, tensor_label(index, "role"));
+      require(entry.rank == spec.shape.rank, tensor_label(index, "rank"));
+      require(entry.dim0 == spec.shape.dimensions[0],
+              tensor_label(index, "dim0"));
+      require(entry.dim1 == spec.shape.dimensions[1],
+              tensor_label(index, "dim1"));
+      require(entry.dim2 == spec.shape.dimensions[2],
+              tensor_label(index, "dim2"));
+      const bool nvfp4 = entry.storage_type == StorageType::nvfp4_w4a4;
+      const bool fp8 = entry.storage_type == StorageType::fp8_w8a8;
+      const bool g32_w4 = entry.storage_type == StorageType::int4_g32_u8;
+      const bool g32_w8 = entry.storage_type == StorageType::int8_row_fp32;
+      const bool native_sm120 = nvfp4 || fp8;
+      const bool native_g32_proj = g32_w4 || g32_w8;
+      const bool projection_role = entry.role == model::TensorRole::gate_proj ||
+                                   entry.role == model::TensorRole::up_proj ||
+                                   entry.role == model::TensorRole::down_proj ||
+                                   entry.role == model::TensorRole::q_proj ||
+                                   entry.role == model::TensorRole::k_proj ||
+                                   entry.role == model::TensorRole::v_proj ||
+                                   entry.role == model::TensorRole::o_proj;
+      require(!(native_sm120 || native_g32_proj) || projection_role,
+              tensor_label(index, "native projection role"));
+      require(!header_.native_g32 || !projection_role || native_g32_proj,
+              tensor_label(index, "g32 projection storage type"));
+      require(!native_sm120 || (entry.layer >= 0 && entry.rank == 2 && entry.dim0 > 0 &&
+                                entry.dim1 > 0 && (!nvfp4 || entry.dim1 % 16 == 0)),
+              tensor_label(index, "packed dimensions"));
+      require(!g32_w4 || (entry.layer >= 0 && entry.rank == 2 && entry.dim0 > 0 &&
+                          entry.dim0 % 8 == 0 && entry.dim1 > 0 && entry.dim1 % 32 == 0),
+              tensor_label(index, "g32 w4 dimensions"));
+      require(!g32_w8 || (entry.layer >= 0 && entry.rank == 2 && entry.dim0 > 0 &&
+                          entry.dim1 > 0 && entry.dim1 % 2 == 0),
+              tensor_label(index, "g32 w8 dimensions"));
+      const auto packed_bytes = nvfp4 ? nvfp4_packed_bytes(entry.dim0, entry.dim1) :
+                                fp8 ? fp8_packed_bytes(entry.dim0, entry.dim1) : 0;
+      const auto scale_bytes = nvfp4 ? nvfp4_scale_bytes(entry.dim0, entry.dim1) : 0;
+      const std::uint64_t expected_bytes =
+          g32_w4 ? g32_u8_total_bytes(entry.dim0, entry.dim1) :
+          g32_w8 ? int8_row_fp32_total_bytes(entry.dim0, entry.dim1) :
+          native_sm120 ? packed_bytes + scale_bytes + 8 : spec.byte_count();
+      require(entry.byte_length == expected_bytes,
+              tensor_label(index, "byte length"));
+      if (native_sm120) {
+        const auto* globals = mapping_ + entry.file_offset + packed_bytes + scale_bytes;
+        const auto weight_bits = read_u32_le(globals);
+        const auto input_bits = read_u32_le(globals + 4);
+        std::memcpy(&entry.weight_scale_2, &weight_bits, sizeof(float));
+        std::memcpy(&entry.input_scale, &input_bits, sizeof(float));
+        require(std::isfinite(entry.weight_scale_2) && entry.weight_scale_2 > 0 &&
+                    std::isfinite(entry.input_scale) && entry.input_scale > 0,
+                "tensor " + std::to_string(index) + " has invalid packed global scales");
+        if (fp8) {
+          const float input_inverse = 1.0f / entry.input_scale;
+          const float output_scale = entry.weight_scale_2 * entry.input_scale;
+          require(std::isfinite(input_inverse) && std::isfinite(output_scale) && output_scale > 0,
+                  "tensor " + std::to_string(index) + " has FP8 global scales outside the executable FP32 range");
+        }
+      }
+    }
 
     const std::uint64_t slot_bytes = checked_align_up(
         entry.byte_length, model::kStorageAlignment,
@@ -431,22 +520,6 @@ void ArtifactFile::ValidateMetadata() {
         checked_add(payload_bytes, slot_bytes, "payload byte count");
     require(cursor <= header_.file_bytes,
             "tensor " + std::to_string(index) + " exceeds artifact");
-    if (native) {
-      const auto* globals = mapping_ + entry.file_offset + packed_bytes + scale_bytes;
-      const auto weight_bits = read_u32_le(globals);
-      const auto input_bits = read_u32_le(globals + 4);
-      std::memcpy(&entry.weight_scale_2, &weight_bits, sizeof(float));
-      std::memcpy(&entry.input_scale, &input_bits, sizeof(float));
-      require(std::isfinite(entry.weight_scale_2) && entry.weight_scale_2 > 0 &&
-                  std::isfinite(entry.input_scale) && entry.input_scale > 0,
-              "tensor " + std::to_string(index) + " has invalid packed global scales");
-      if (fp8) {
-        const float input_inverse = 1.0f / entry.input_scale;
-        const float output_scale = entry.weight_scale_2 * entry.input_scale;
-        require(std::isfinite(input_inverse) && std::isfinite(output_scale) && output_scale > 0,
-                "tensor " + std::to_string(index) + " has FP8 global scales outside the executable FP32 range");
-      }
-    }
     entries_[index] = entry;
   }
 

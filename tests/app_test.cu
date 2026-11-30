@@ -109,9 +109,6 @@ bool run_self_tests(std::string* failure) {
         fail("server cache telemetry", "fixed bucket encoding is incorrect");
       }
     }
-    if (!weight_ids_are_valid()) {
-      fail("weight map", "compile-time role/layer map is invalid");
-    }
     if (ScratchLayout::kBytes != 1'721'856) {
       fail("scratch layout", "byte count changed");
     }

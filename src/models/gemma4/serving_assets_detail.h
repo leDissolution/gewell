@@ -58,6 +58,30 @@ inline void keys(const json& value, const std::initializer_list<const char*> exp
   for (const char* key : expected) require(value.contains(key), label + " is missing " + key);
 }
 
+inline std::string read_tokenizer_entry(const fs::path& directory, const json& tokenizer) {
+  keys(tokenizer, {"file", "bytes", "sha256"}, "tokenizer");
+  require(tokenizer.at("file") == "tokenizer.json", "wrong asset filename for tokenizer.json");
+  auto tokenizer_data = read_file(directory / "tokenizer.json", 128 * 1024 * 1024);
+  require(tokenizer.at("bytes").is_number_unsigned() &&
+              tokenizer.at("bytes").get<std::uint64_t>() == tokenizer_data.size(),
+          "wrong byte length for tokenizer.json");
+  require(tokenizer.at("sha256").is_string() && sha256(tokenizer_data) == tokenizer.at("sha256"),
+          "SHA-256 mismatch for tokenizer.json");
+  return tokenizer_data;
+}
+
+inline void validate_v7_top_level(const json& manifest) {
+  require(manifest.is_object(), "manifest must be a JSON object");
+  for (const char* required : {"schema_version", "architecture", "format", "weights", "tokenizer"}) {
+    require(manifest.contains(required), std::string("manifest is missing ") + required);
+  }
+  const std::size_t allowed = manifest.contains("precision") ? 6 : 5;
+  require(manifest.size() == allowed, "manifest has unexpected fields");
+  if (manifest.contains("precision")) {
+    require(manifest.at("precision").is_object(), "manifest precision must be a JSON object");
+  }
+}
+
 inline std::string read_tokenizer(const fs::path& directory, const json& manifest) {
     const auto& serving = manifest.at("serving");
     keys(serving, {"repository", "revision", "assets"}, "serving");

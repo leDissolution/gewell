@@ -244,7 +244,7 @@ class Executor {
                 ? mtp_attention::scratch_bytes(1, global_capacity_) : std::size_t{0})),
         prefill_attention_scratch_(prefill::tensor_attention_scratch_bytes(
             std::max({prefill_chunk_tokens_, chunk_cap, model::kVisionMaxSoftTokenCount}))),
-        caches_(global_capacity_, persistent_cache, persistent_execution, local_format, global_format),
+        caches_(weights.layout(), global_capacity_, persistent_cache, persistent_execution, local_format, global_format),
         outputs_(static_cast<std::size_t>(new_token_count) *
                  sizeof(std::uint32_t)),
         primary_plans_(prefill_chunk_tokens_),
@@ -263,12 +263,12 @@ class Executor {
       fp8_attention_ = std::make_unique<prefill::Fp8Attention>(std::max(prefill_chunk_tokens_, chunk_cap));
     if (weights.has_native()) {
       nvfp4_projections_ = std::make_unique<gewell::nvfp4::ProjectionPlans>(
-          handle_.get(), weights.native_weights(), activation_policy_);
+          handle_.get(), weights.native_weights(), activation_policy_, weights.layout());
       nvfp4_projections_->prepare(prefill_chunk_tokens_);
       nvfp4_projections_->prepare(1);
     }
     if (weights.has_fp8()) {
-      fp8_projections_ = std::make_unique<gewell::fp8::ProjectionPlans>(handle_.get(), weights.fp8_weights());
+      fp8_projections_ = std::make_unique<gewell::fp8::ProjectionPlans>(handle_.get(), weights.fp8_weights(), weights.layout());
       fp8_projections_->prepare(prefill_chunk_tokens_);
       fp8_projections_->prepare(1);
     }
@@ -277,7 +277,8 @@ class Executor {
       fail("MTP depth", "fixed depth exceeds the verifier row limit");
     mtp_depth_ = std::min(mtp_depth, new_token_count > 1 ? new_token_count - 2 : 0);
     if (mtp_depth_) {
-      const std::size_t bytes = mtp_target::Verifier::staging_bytes(mtp_depth_ + 1);
+      const std::size_t bytes =
+          mtp_target::Verifier::staging_bytes(mtp_depth_ + 1, weights.layout());
       void* staging = nullptr;
       if (persistent_cache_) {
         staging = persistent_cache_->acquire_speculative_staging(
@@ -287,9 +288,9 @@ class Executor {
         staging = mtp_staging_->data();
       }
       mtp_ = std::make_unique<mtp_cycle::Cycle>(
-          handle_.get(), weights.pointers(), global_capacity_, mtp_depth_,
+          handle_.get(), weights.mtp_pointers(), global_capacity_, mtp_depth_,
           staging, bytes, &weights.native_weights(), activation_policy_, &weights.fp8_weights(),
-          local_compute_, global_compute_);
+          local_compute_, global_compute_, &weights.assistant_scales(), weights.layout());
       mtp_uniforms_.resize(2 * mtp_depth_ + 1);
     }
     std::uint32_t previous_trigger = 0;
@@ -310,13 +311,14 @@ class Executor {
         tail_rows != 0) {
       tail_plans_ = std::make_unique<RuntimeChunkPlans>(tail_rows);
     }
-    for (std::size_t layer = 0; layer < model::kLayerCount; ++layer) {
-      const LayerWeightIds& ids = kWeightIds[layer];
+    layers_.resize(weights_.layout().layer_count());
+    for (std::size_t layer = 0; layer < weights_.layout().layer_count(); ++layer) {
+      const LayerWeightIds& ids = weights_.layout().weights()[layer];
       layers_[layer] = {
           weights.pointer(ids.input_norm),
           weights.projection_pointer(ids.q_proj),
           weights.projection_pointer(ids.k_proj),
-          model::is_global_layer(layer) ? nullptr : weights.projection_pointer(ids.v_proj),
+          weights_.layout().is_global(layer) ? nullptr : weights.projection_pointer(ids.v_proj),
           weights.pointer(ids.q_norm),
           weights.pointer(ids.k_norm),
           weights.projection_pointer(ids.o_proj),
@@ -388,7 +390,7 @@ class Executor {
       fail("replay chunk", "invalid static-cache replay range");
     prefill_chunk(tokens, position, rows, plans_for(rows), false, nullptr);
     primitives::rms_norm(at<BFloat16>(scratch_layout_.kH0),
-        weights_.pointer(model::kFinalNormPhysicalId),
+        weights_.pointer(weights_.layout().final_norm_id()),
         at<BFloat16>(scratch_layout_.kH1), rows,
         model::kHiddenSize, 1.0e-6F, stream_.get());
     replay_chunk_rows_ = rows;
@@ -401,7 +403,7 @@ class Executor {
     auto& plan = replay_heads_[rows];
     if (!plan) plan = std::make_unique<LinearPlan>(rows, model::kHiddenSize, model::kVocabSize);
     plan->run(handle_.get(), terminal_hidden() + std::size_t(first_row) * model::kHiddenSize,
-              weights_.pointer(model::kLmHeadLogicalId), logits, stream_.get());
+              weights_.pointer(weights_.layout().lm_head_id()), logits, stream_.get());
     primitives::softcap_logits(logits, capped, rows * model::kVocabSize, 30.0F, stream_.get());
   }
 
@@ -440,9 +442,10 @@ class Executor {
     }
     if (mtp_depth)
       batch_mtp_ = std::make_unique<mtp_cycle::Batch>(handle_.get(),
-          mtp_cycle::make_31b_batch_target(handle_.get(), weights_.pointers(),
+          mtp_cycle::make_31b_batch_target(handle_.get(), weights_.mtp_pointers(),
               capacity * (mtp_depth + 1), global_capacity_, &weights_.native_weights(),
-              activation_policy_, &weights_.fp8_weights(), local_compute_, global_compute_),
+              activation_policy_, &weights_.fp8_weights(), local_compute_, global_compute_,
+              &weights_.assistant_scales(), weights_.layout()),
           global_capacity_, capacity, mtp_depth, staging, staging_bytes,
           local_compute_, global_compute_);
   }
@@ -476,7 +479,7 @@ class Executor {
       primitives::rms_norm(
           at<BFloat16>(scratch_layout_.kH0) +
               std::size_t(segment.offset + segment.rows - 1) * model::kHiddenSize,
-          weights_.pointer(model::kFinalNormPhysicalId),
+          weights_.pointer(weights_.layout().final_norm_id()),
           static_cast<BFloat16*>(inputs[i].hidden.value), 1, model::kHiddenSize, 1.0e-6F, stream_.get());
     }
   }
@@ -491,7 +494,7 @@ class Executor {
           model::kHiddenSize * sizeof(BFloat16), cudaMemcpyDeviceToDevice, stream_.get()),
           "restore shared prefix terminal hidden");
     else persistent_cache_->restore_terminal_hidden(execution, hidden, stream_.get());
-    lm_head_.run(handle_.get(), hidden, weights_.pointer(model::kLmHeadLogicalId),
+    lm_head_.run(handle_.get(), hidden, weights_.pointer(weights_.layout().lm_head_id()),
                  logits, stream_.get());
     primitives::softcap_and_argmax(logits, batch_capped_logits(0), batch_output_ids(),
                                    model::kVocabSize, 30.0F, stream_.get());
@@ -510,7 +513,7 @@ class Executor {
       proposal.target_hidden = input.target_hidden;
       proposal.position = input.position;
       proposal.depth = input.depth;
-      proposal.caches.resize(model::kLayerCount);
+      proposal.caches.resize(weights_.layout().layer_count());
       for (std::size_t layer = 0; layer < proposal.caches.size(); ++layer)
         proposal.caches[layer] = persistent_cache_->layer(input.execution, layer);
       proposal.temperature = input.temperature;
@@ -528,7 +531,7 @@ class Executor {
   }
 
   void commit_batch_mtp(const std::vector<BatchMtpCommitInput>& inputs) {
-    std::vector<mtp_cycle::BatchCaches> views(inputs.size(), mtp_cycle::BatchCaches(model::kLayerCount));
+    std::vector<mtp_cycle::BatchCaches> views(inputs.size(), mtp_cycle::BatchCaches(weights_.layout().layer_count()));
     std::vector<mtp_cycle::BatchCommitInput> commits;
     commits.reserve(inputs.size());
     for (std::size_t i = 0; i < inputs.size(); ++i) {
@@ -712,8 +715,8 @@ class Executor {
     std::vector<primitives::DecodeAttentionInput> attention_inputs(rows > 1 ? rows : 0);
     std::vector<mtp_attention::BatchInput> fp8_inputs(
         local_compute_ == attention::Compute::fp8 || global_compute_ == attention::Compute::fp8 ? rows : 0);
-    for (std::uint32_t layer = 0; layer < model::kLayerCount; ++layer) {
-      const bool global = model::is_global_layer(layer);
+    for (std::uint32_t layer = 0; layer < weights_.layout().layer_count(); ++layer) {
+      const bool global = weights_.layout().is_global(layer);
       const bool fp8_compute = (global ? global_compute_ : local_compute_) == attention::Compute::fp8;
       const auto kind = global ? model::AttentionKind::global : model::AttentionKind::local;
       const auto head_size = global ? model::kGlobalHeadSize : model::kLocalHeadSize;
@@ -776,13 +779,13 @@ class Executor {
           weight.post_attention_norm, h0, weight.pre_feedforward_norm, h1, rows, stream);
       project_mlp(plans, rows, layer, h1, gate, up, product, h0,
                   stream, gewell::nvfp4::Phase::decode);
-      const auto* next_norm = layer + 1 < model::kLayerCount ? layers_[layer + 1].input_norm
-                                           : weights_.pointer(model::kFinalNormPhysicalId);
+      const auto* next_norm = layer + 1 < weights_.layout().layer_count() ? layers_[layer + 1].input_norm
+                                           : weights_.pointer(weights_.layout().final_norm_id());
       primitives::post_feedforward_residual_scalar_next_norm_rows(h0,
           weight.post_feedforward_norm, h2, weight.layer_scalar, next_norm, h1, rows, stream);
     }
     auto* logits = static_cast<BFloat16*>(batch_logits_->data());
-    batch_heads_.at(rows)->run(handle_.get(), h1, weights_.pointer(model::kLmHeadLogicalId),
+    batch_heads_.at(rows)->run(handle_.get(), h1, weights_.pointer(weights_.layout().lm_head_id()),
                                logits, stream);
     if (rows > 1)
       primitives::softcap_and_argmax_rows(logits, batch_capped_logits(0), batch_output_ids(),
@@ -916,7 +919,7 @@ class Executor {
       // boundary. No prefill chunk ran, so the output head must run here
       // before the first decision is selected from it.
       lm_head_.run(handle_.get(), hidden_scratch,
-                   weights_.pointer(model::kLmHeadLogicalId),
+                   weights_.pointer(weights_.layout().lm_head_id()),
                    at<BFloat16>(scratch_layout_.kLogits),
                    stream_.get());
       primitives::softcap_and_argmax(
@@ -988,7 +991,7 @@ class Executor {
         if (result.mtp_accepted_histogram.empty())
           result.mtp_accepted_histogram.resize(mtp_depth_ + 1);
         mtp_->prepare(depth);
-        mtp_target::Caches views;
+        mtp_target::Caches views(weights_.layout().layer_count());
         for (std::size_t layer = 0; layer < views.size(); ++layer) views[layer] = caches_.layer(layer);
         mtp_uniforms_.resize(2 * depth + 1);
         for (float& u : mtp_uniforms_) u = std::min(
@@ -1155,7 +1158,7 @@ class Executor {
                   std::uint32_t layer, model::TensorRole role,
                   const BFloat16* input, const BFloat16* bf16_weight,
                   BFloat16* output, cudaStream_t stream, gewell::nvfp4::Phase phase) {
-    const auto& ids = kWeightIds[layer];
+    const auto& ids = weights_.layout().weights()[layer];
     const auto id = role == model::TensorRole::q_proj ? ids.q_proj
                   : role == model::TensorRole::k_proj ? ids.k_proj
                   : role == model::TensorRole::v_proj ? ids.v_proj
@@ -1164,7 +1167,7 @@ class Executor {
                   : role == model::TensorRole::up_proj ? ids.up_proj
                                                        : ids.down_proj;
     const auto& fp8_weight = weights_.fp8_weights()[id];
-    const auto& shape = model::kPhysicalTensors[id].shape;
+    const auto& shape = weights_.layout().specs()[id].shape;
     if (fp8_weight.data) {
       fp8_projections_->run(rows, shape.dimensions[1], shape.dimensions[0],
                             input, fp8_weight, output, stream);
@@ -1187,13 +1190,13 @@ class Executor {
                    BFloat16* qr, BFloat16* kr, BFloat16* vr,
                    BFloat16* qn, BFloat16* kn, BFloat16* vn,
                    cudaStream_t stream, gewell::nvfp4::Phase phase) {
-    const bool global = model::is_global_layer(layer);
+    const bool global = weights_.layout().is_global(layer);
     const auto kind = global ? model::AttentionKind::global : model::AttentionKind::local;
     const auto d = global ? model::kGlobalHeadSize : model::kLocalHeadSize;
     const auto heads = global ? model::kGlobalKvHeadCount : model::kLocalKvHeadCount;
     const auto& w = layers_[layer];
-    const auto fp8_joined = gewell::fp8::qkv_weight(weights_.fp8_weights(), layer);
-    if (const auto* joined = fusion::qkv_weight(weights_.pointers(), layer)) {
+    const auto fp8_joined = gewell::fp8::qkv_weight(weights_.fp8_weights(), layer, weights_.layout());
+    if (const auto* joined = fusion::qkv_weight(weights_.pointers(), layer, weights_.layout())) {
       plans.qkv(global).run(handle_.get(), input, joined, qr, stream);
       primitives::qkv_rms_norm(qr, w.q_norm, w.k_norm, qn, kn, vn, rows, kind, stream);
     } else if (fp8_joined.data) {
@@ -1218,7 +1221,7 @@ class Executor {
                        BFloat16* output,
                        cudaStream_t stream, gewell::nvfp4::Phase phase) {
     const auto& w = layers_[layer];
-    const auto& ids = kWeightIds[layer];
+    const auto& ids = weights_.layout().weights()[layer];
     const auto native = gewell::nvfp4::gate_up_weight(
         weights_.native_weights()[ids.gate_proj], weights_.native_weights()[ids.up_proj]);
     const auto* bf16 = fusion::gate_up_weight(w.gate_proj, w.up_proj, rows);
@@ -1370,8 +1373,8 @@ class Executor {
     qkv_inputs.reserve(segments.size());
     primitives::rms_norm(h0, layers_[0].input_norm, h1, rows,
                          model::kHiddenSize, 1.0e-6F, stream);
-    for (std::uint32_t layer = 0; layer < model::kLayerCount; ++layer) {
-      const bool global = model::is_global_layer(layer);
+    for (std::uint32_t layer = 0; layer < weights_.layout().layer_count(); ++layer) {
+      const bool global = weights_.layout().is_global(layer);
       const model::AttentionKind kind =
           global ? model::AttentionKind::global : model::AttentionKind::local;
       const std::uint32_t kv_heads =
@@ -1383,8 +1386,8 @@ class Executor {
       const auto d = global ? model::kGlobalHeadSize : model::kLocalHeadSize;
       const auto query_width = model::kQueryHeadCount * d;
       const auto kv_width = kv_heads * d;
-      const auto fp8_joined = gewell::fp8::qkv_weight(weights_.fp8_weights(), layer);
-      const auto* joined = fusion::qkv_weight(weights_.pointers(), layer);
+      const auto fp8_joined = gewell::fp8::qkv_weight(weights_.fp8_weights(), layer, weights_.layout());
+      const auto* joined = fusion::qkv_weight(weights_.pointers(), layer, weights_.layout());
       if (joined) {
         plans.qkv(global).run(handle_.get(), h1, joined, q_raw, stream);
       } else if (fp8_joined.data) {
@@ -1509,8 +1512,8 @@ class Executor {
           h2, weight.post_attention_norm, h0, weight.pre_feedforward_norm, h1, rows, stream);
       project_mlp(plans, rows, layer, h1, gate, up, product, h0,
                   stream, gewell::nvfp4::Phase::prefill);
-      const auto* next_norm = layer + 1 < model::kLayerCount ? layers_[layer + 1].input_norm
-                         : produce_token ? weights_.pointer(model::kFinalNormPhysicalId) : nullptr;
+      const auto* next_norm = layer + 1 < weights_.layout().layer_count() ? layers_[layer + 1].input_norm
+                         : produce_token ? weights_.pointer(weights_.layout().final_norm_id()) : nullptr;
       primitives::post_feedforward_residual_scalar_next_norm_prefill(
           h0, weight.post_feedforward_norm, h2, weight.layer_scalar, next_norm, h1, rows, stream);
     }
@@ -1519,7 +1522,7 @@ class Executor {
       const BFloat16* const final_row =
           h1 + static_cast<std::size_t>(rows - 1) * model::kHiddenSize;
       lm_head_.run(handle_.get(), final_row,
-                   weights_.pointer(model::kLmHeadLogicalId), logits, stream);
+                   weights_.pointer(weights_.layout().lm_head_id()), logits, stream);
       primitives::softcap_and_argmax(logits, capped_logits, argmax(),
                                      model::kVocabSize, 30.0F, stream);
     }
@@ -1573,8 +1576,8 @@ class Executor {
     primitives::generate_rope_factors_m1(local_cos, local_sin, global_cos,
                                          global_sin, position, stream);
     primitives::rms_norm_hidden_m1(h0, layers_[0].input_norm, h1, stream);
-    for (std::uint32_t layer = 0; layer < model::kLayerCount; ++layer) {
-      const bool global = model::is_global_layer(layer);
+    for (std::uint32_t layer = 0; layer < weights_.layout().layer_count(); ++layer) {
+      const bool global = weights_.layout().is_global(layer);
       const model::AttentionKind kind =
           global ? model::AttentionKind::global : model::AttentionKind::local;
       const std::uint32_t kv_heads =
@@ -1639,15 +1642,15 @@ class Executor {
       project_mlp(decode_plans_, 1, layer, h1, gate, up, product, h0,
                   stream, gewell::nvfp4::Phase::decode);
       const BFloat16* const next_norm_weight =
-          layer + 1 < model::kLayerCount
+          layer + 1 < weights_.layout().layer_count()
               ? layers_[layer + 1].input_norm
-              : weights_.pointer(model::kFinalNormPhysicalId);
+              : weights_.pointer(weights_.layout().final_norm_id());
       primitives::post_feedforward_residual_scalar_next_norm_m1(
           h0, weight.post_feedforward_norm, h2, weight.layer_scalar,
           next_norm_weight, h1, stream);
     }
     lm_head_.run(handle_.get(), h1,
-                 weights_.pointer(model::kLmHeadLogicalId), logits, stream);
+                 weights_.pointer(weights_.layout().lm_head_id()), logits, stream);
     primitives::softcap_and_argmax(logits, capped_logits, argmax(),
                                    model::kVocabSize, 30.0F, stream);
   }
@@ -1700,7 +1703,7 @@ class Executor {
   SamplingSettings sampling_;
   std::unique_ptr<DeviceAllocation> sampling_scratch_;
   std::mt19937_64 rng_{std::random_device{}()};
-  std::array<LayerWeights, model::kLayerCount> layers_{};
+  std::vector<LayerWeights> layers_;
   std::uint32_t mtp_depth_{};
   std::unique_ptr<DeviceAllocation> mtp_staging_;
   std::unique_ptr<mtp_cycle::Cycle> mtp_;

@@ -6,6 +6,9 @@
 #include "gewell/vision_engine.h"
 #include "gewell/weight_qdq.h"
 #include "models/gemma4/31b/sm120/runtime_backend.h"
+#include "models/gemma4/31b/g32/runtime_backend.h"
+#include "models/gemma4/31b/sm120/cache_config.h"
+#include "gewell/models/gemma4/26b_a4b/cache_config.h"
 #include "models/gemma4/26b_a4b/sm120/runtime_backend.h"
 #include "models/gemma4/31b/sm120/weights.cuh"
 #include "models/gemma4/31b/sm120/runner_support.cuh"
@@ -277,20 +280,31 @@ int run_jobs(const std::string& artifact_path, std::uint32_t max_batch,
   const auto selected_model = artifact_model(artifact_path);
   resolve_prefill_caps(selected_model, settings.prefill_chunk_tokens, settings.prefill_batch_tokens);
   const auto& contract = text_contract(selected_model);
-  const auto limits = live_batch_limits(max_batch, settings, 256, selected_model);
+  const auto geometry = selected_model == ModelKind::gemma4_26b_a4b
+      ? gemma4_26b_a4b::sm120::kCacheGeometry
+      : sm120::cache_geometry(artifact::ArtifactFile::Open(artifact_path).layout());
+  const auto limits = live_batch_limits(max_batch, settings, 256, selected_model, geometry);
   Signals signals;
   DiagnosticsToStderr diagnostics;
   offline::Channel channel(STDIN_FILENO, STDOUT_FILENO);
-  sm120::validate_cuda_device();
+  const int device_sm = sm120::validate_cuda_device();
   std::unique_ptr<sm120::WeightArena> weights;
   std::unique_ptr<ExecutionBackend> backend;
   if (selected_model == ModelKind::gemma4_26b_a4b) {
+    sm120::require_sm120(device_sm, "Gemma 4 26B-A4B");
     backend = gemma4_26b_a4b::sm120::make_runtime_backend(gemma4_26b_a4b::ArtifactFile::Open(artifact_path), limits, settings.nvfp4_activation_policy, settings.assistant_path, settings.vision_path, qdq_mask_path);
   } else {
     auto file = artifact::ArtifactFile::Open(artifact_path);
-    const auto mask = qdq_mask_path.empty() ? qdq::Mask{} : qdq::Mask::Load(qdq_mask_path);
-    weights = std::make_unique<sm120::WeightArena>(file, mask, settings.mtp_depth ? settings.assistant_path : "", settings.vision_path);
-    backend = sm120::make_runtime_backend(*weights, limits, settings.nvfp4_activation_policy);
+    if (file.header().native_g32) {
+      if (!qdq_mask_path.empty()) throw std::runtime_error("G32 backend does not support --qdq-mask");
+      backend = gemma4_31b::g32::make_runtime_backend(
+          std::move(file), limits, settings.mtp_depth ? settings.assistant_path : "", settings.vision_path);
+    } else {
+      sm120::require_sm120(device_sm, "Gemma 4 31B SM120 backend");
+      const auto mask = qdq_mask_path.empty() ? qdq::Mask(file.layout()) : qdq::Mask::Load(qdq_mask_path, file.layout());
+      weights = std::make_unique<sm120::WeightArena>(file, mask, settings.mtp_depth ? settings.assistant_path : "", settings.vision_path);
+      backend = sm120::make_runtime_backend(*weights, limits, settings.nvfp4_activation_policy);
+    }
   }
   std::map<std::string, Job> jobs;
   const auto prepared_image_bytes = std::make_shared<std::size_t>(0);

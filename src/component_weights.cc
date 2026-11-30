@@ -14,6 +14,43 @@ void require(bool condition, const std::string& message) {
   if (!condition) throw std::runtime_error("component weights: " + message);
 }
 constexpr std::size_t kMaxHeaderBytes = 4 * 1024 * 1024;
+
+const char* safetensors_dtype_name(DType dtype) {
+  switch (dtype) {
+    case DType::bf16: return "BF16";
+    case DType::i8: return "I8";
+    case DType::f32: return "F32";
+  }
+  return "";
+}
+}
+
+std::string safetensors_format(const std::string& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  require(fd >= 0, "cannot open " + path);
+  std::uint8_t len_buf[8]{};
+  const ssize_t n = ::pread(fd, len_buf, 8, 0);
+  if (n != 8) {
+    ::close(fd);
+    require(false, "invalid safetensors file: " + path);
+  }
+  std::uint64_t header_bytes = 0;
+  for (unsigned i = 0; i < 8; ++i) header_bytes |= std::uint64_t(len_buf[i]) << (8 * i);
+  if (header_bytes == 0 || header_bytes > kMaxHeaderBytes) {
+    ::close(fd);
+    require(false, "invalid safetensors header length: " + path);
+  }
+  std::string header_str(header_bytes, '\0');
+  const ssize_t hn = ::pread(fd, header_str.data(), header_bytes, 8);
+  ::close(fd);
+  require(hn == static_cast<ssize_t>(header_bytes), "truncated safetensors header: " + path);
+  const auto header = nlohmann::json::parse(header_str);
+  if (header.is_object() && header.contains("__metadata__") &&
+      header["__metadata__"].is_object() && header["__metadata__"].contains("format") &&
+      header["__metadata__"]["format"].is_string()) {
+    return header["__metadata__"]["format"].get<std::string>();
+  }
+  return {};
 }
 
 File::File(const std::string& path, const std::vector<TensorSpec>& specs) {
@@ -68,7 +105,8 @@ File::File(const std::string& path, const std::vector<TensorSpec>& specs) {
       const auto& entry = header[name];
       require(entry.is_object() && entry.size() == 3 && entry.contains("dtype") &&
                   entry.contains("shape") && entry.contains("data_offsets"), "invalid tensor entry: " + name);
-      require(entry["dtype"] == "BF16", "only BF16 component weights are supported: " + name);
+      require(entry["dtype"] == safetensors_dtype_name(spec.dtype),
+              "unexpected component tensor dtype for " + name);
       const auto& shape = entry["shape"];
       require(shape.is_array() && shape.size() == spec.shape.size(), "wrong shape: " + name);
       for (std::size_t axis = 0; axis < shape.size(); ++axis)
@@ -81,7 +119,7 @@ File::File(const std::string& path, const std::vector<TensorSpec>& specs) {
       require(begin <= end && end <= mapping_bytes_ - data_offset && end - begin == spec.byte_count(),
               "wrong byte range: " + name);
       spans.emplace_back(begin, end);
-      tensors_.push_back({spec.physical_id, mapping_ + data_offset + begin, spec.byte_count()});
+      tensors_.push_back({spec.physical_id, mapping_ + data_offset + begin, spec.byte_count(), spec.dtype});
     }
     std::sort(spans.begin(), spans.end());
     std::size_t cursor = 0;

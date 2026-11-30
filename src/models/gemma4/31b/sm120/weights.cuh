@@ -6,106 +6,7 @@
 
 namespace gewell::gemma4_31b::sm120 {
 
-struct LayerWeightIds {
-  std::size_t input_norm{};
-  std::size_t q_proj{};
-  std::size_t k_proj{};
-  std::size_t v_proj{std::numeric_limits<std::size_t>::max()};
-  std::size_t q_norm{};
-  std::size_t k_norm{};
-  std::size_t o_proj{};
-  std::size_t post_attention_norm{};
-  std::size_t pre_feedforward_norm{};
-  std::size_t gate_proj{};
-  std::size_t up_proj{};
-  std::size_t down_proj{};
-  std::size_t post_feedforward_norm{};
-  std::size_t layer_scalar{};
-};
-
-constexpr std::array<LayerWeightIds, model::kLayerCount> make_weight_ids() {
-  std::array<LayerWeightIds, model::kLayerCount> result{};
-  for (std::size_t layer = 0; layer < result.size(); ++layer) {
-    const std::size_t base = 1 + 14 * layer - layer / 6;
-    LayerWeightIds ids{};
-    ids.input_norm = base;
-    ids.q_proj = base + 1;
-    ids.k_proj = base + 2;
-    if (model::is_global_layer(layer)) {
-      ids.q_norm = base + 3;
-      ids.k_norm = base + 4;
-      ids.o_proj = base + 5;
-      ids.post_attention_norm = base + 6;
-      ids.pre_feedforward_norm = base + 7;
-      ids.gate_proj = base + 8;
-      ids.up_proj = base + 9;
-      ids.down_proj = base + 10;
-      ids.post_feedforward_norm = base + 11;
-      ids.layer_scalar = base + 12;
-    } else {
-      ids.v_proj = base + 3;
-      ids.q_norm = base + 4;
-      ids.k_norm = base + 5;
-      ids.o_proj = base + 6;
-      ids.post_attention_norm = base + 7;
-      ids.pre_feedforward_norm = base + 8;
-      ids.gate_proj = base + 9;
-      ids.up_proj = base + 10;
-      ids.down_proj = base + 11;
-      ids.post_feedforward_norm = base + 12;
-      ids.layer_scalar = base + 13;
-    }
-    result[layer] = ids;
-  }
-  return result;
-}
-
-inline constexpr auto kWeightIds = make_weight_ids();
-
-constexpr bool tensor_is(std::size_t id, std::size_t layer,
-                         model::TensorRole role) {
-  return id < model::kPhysicalTensors.size() &&
-         model::kPhysicalTensors[id].layer == static_cast<std::int16_t>(layer) &&
-         model::kPhysicalTensors[id].role == role;
-}
-
-constexpr bool weight_ids_are_valid() {
-  for (std::size_t layer = 0; layer < model::kLayerCount; ++layer) {
-    const LayerWeightIds& ids = kWeightIds[layer];
-    if (!tensor_is(ids.input_norm, layer, model::TensorRole::input_norm) ||
-        !tensor_is(ids.q_proj, layer, model::TensorRole::q_proj) ||
-        !tensor_is(ids.k_proj, layer, model::TensorRole::k_proj) ||
-        !tensor_is(ids.q_norm, layer, model::TensorRole::q_norm) ||
-        !tensor_is(ids.k_norm, layer, model::TensorRole::k_norm) ||
-        !tensor_is(ids.o_proj, layer, model::TensorRole::o_proj) ||
-        !tensor_is(ids.post_attention_norm, layer,
-                   model::TensorRole::post_attention_norm) ||
-        !tensor_is(ids.pre_feedforward_norm, layer,
-                   model::TensorRole::pre_feedforward_norm) ||
-        !tensor_is(ids.gate_proj, layer, model::TensorRole::gate_proj) ||
-        !tensor_is(ids.up_proj, layer, model::TensorRole::up_proj) ||
-        !tensor_is(ids.down_proj, layer, model::TensorRole::down_proj) ||
-        !tensor_is(ids.post_feedforward_norm, layer,
-                   model::TensorRole::post_feedforward_norm) ||
-        !tensor_is(ids.layer_scalar, layer,
-                   model::TensorRole::layer_scalar)) {
-      return false;
-    }
-    if (model::is_global_layer(layer)) {
-      if (ids.v_proj != std::numeric_limits<std::size_t>::max()) {
-        return false;
-      }
-    } else if (!tensor_is(ids.v_proj, layer, model::TensorRole::v_proj)) {
-      return false;
-    }
-  }
-  return model::kPhysicalTensors[model::kFinalNormPhysicalId].role ==
-             model::TensorRole::final_norm &&
-         model::kPhysicalTensors[model::kFinalNormPhysicalId].layer ==
-             model::kNoLayer;
-}
-
-static_assert(weight_ids_are_valid());
+using model::LayerWeightIds;
 
 class WeightArena {
  public:
@@ -114,7 +15,10 @@ class WeightArena {
 
   WeightArena(const artifact::ArtifactFile& file, const qdq::Mask& mask,
               const std::string& assistant_path = {}, const std::string& vision_path = {})
-      : allocation_(static_cast<std::size_t>(file.header().payload_bytes)) {
+      : layout_(file.layout()),
+        allocation_(checked_payload_bytes(file, assistant_path)),
+        pointers_(layout_.logical_tensor_count()), native_weights_(layout_.logical_tensor_count()),
+        fp8_weights_(layout_.logical_tensor_count()) {
     const auto* source = file.payload_data();
     auto* destination = static_cast<std::uint8_t*>(allocation_.data());
     std::size_t copied = 0;
@@ -148,7 +52,7 @@ class WeightArena {
     std::unique_ptr<DeviceAllocation> joined;
     constexpr auto packed = std::size_t(model::kMlpSize) * model::kHiddenSize / 2;
     const auto scales = gewell::nvfp4::scale_storage_bytes(model::kMlpSize, model::kHiddenSize);
-    for (const auto& ids : kWeightIds) {
+    for (const auto& ids : layout_.weights()) {
       auto& gate = native_weights_[ids.gate_proj];
       auto& up = native_weights_[ids.up_proj];
       if (!gate.data || !up.data || gate.input_scale != up.input_scale ||
@@ -170,10 +74,10 @@ class WeightArena {
     // views remain valid when a mixed path needs an individual projection.
     std::vector<std::vector<std::size_t>> fp8_groups;
     std::vector<float> fp8_scales;
-    for (unsigned layer = 0; layer < model::kLayerCount; ++layer) {
-      const auto& ids = kWeightIds[layer];
+    for (unsigned layer = 0; layer < layout_.layer_count(); ++layer) {
+      const auto& ids = layout_.weights()[layer];
       std::vector<std::size_t> qkv{ids.q_proj, ids.k_proj};
-      if (!model::is_global_layer(layer)) qkv.push_back(ids.v_proj);
+      if (!layout_.is_global(layer)) qkv.push_back(ids.v_proj);
       for (auto group : {qkv, std::vector<std::size_t>{ids.gate_proj, ids.up_proj}}) {
         const auto input_scale = fp8_weights_[group.front()].input_scale;
         if (!std::all_of(group.begin(), group.end(), [&](auto id) {
@@ -182,7 +86,7 @@ class WeightArena {
         fp8_groups.push_back(group);
         for (auto id : group) {
           const auto& w = fp8_weights_[id];
-          fp8_scales.insert(fp8_scales.end(), model::kPhysicalTensors[id].shape.dimensions[0],
+          fp8_scales.insert(fp8_scales.end(), layout_.specs()[id].shape.dimensions[0],
                             w.input_scale * w.weight_scale);
         }
       }
@@ -195,14 +99,14 @@ class WeightArena {
       for (const auto& group : fp8_groups) {
         std::size_t bytes = 0;
         for (auto id : group) {
-          const auto& shape = model::kPhysicalTensors[id].shape;
+          const auto& shape = layout_.specs()[id].shape;
           bytes += std::size_t(shape.dimensions[0]) * shape.dimensions[1];
         }
         if (!joined || joined->size() < bytes) joined = std::make_unique<DeviceAllocation>(bytes);
         auto* temp = static_cast<std::uint8_t*>(joined->data());
         std::size_t offset = 0;
         for (auto id : group) {
-          const auto& shape = model::kPhysicalTensors[id].shape;
+          const auto& shape = layout_.specs()[id].shape;
           const auto count = std::size_t(shape.dimensions[0]) * shape.dimensions[1];
           check_cuda(cudaMemcpy(temp + offset, fp8_weights_[id].data, count, cudaMemcpyDeviceToDevice),
                      "join FP8 weight rows");
@@ -214,7 +118,7 @@ class WeightArena {
             static_cast<const float*>(fp8_channel_scales_->data()) + scale_offset;
         offset = 0;
         for (auto id : group) {
-          const auto& shape = model::kPhysicalTensors[id].shape;
+          const auto& shape = layout_.specs()[id].shape;
           fp8_weights_[id].data = base + offset;
           offset += std::size_t(shape.dimensions[0]) * shape.dimensions[1];
           scale_offset += shape.dimensions[0];
@@ -222,16 +126,20 @@ class WeightArena {
       }
     }
     if (!assistant_path.empty())
-      assistant_ = load_component(assistant_path, model::Component::assistant);
+      assistant_ = load_assistant(assistant_path);
     if (!vision_path.empty())
-      vision_ = load_component(vision_path, model::Component::vision);
+      vision_ = load_vision(vision_path);
     console::field("text_weight_bytes", allocation_.size());
     console::field("assistant_weight_bytes", assistant_ ? assistant_->size() : 0);
+    if (!assistant_format_.empty())
+      console::field("assistant_format", assistant_format_);
     console::field("vision_weight_bytes", vision_ ? vision_->size() : 0);
-    pointers_[model::kAssistantLmHeadLogicalId] = pointers_[model::kAssistantLmHeadPhysicalId];
-    pointers_[model::kLmHeadLogicalId] =
+    if (!vision_format_.empty())
+      console::field("vision_format", vision_format_);
+    pointers_[layout_.lm_head_id() + 1] = pointers_[layout_.assistant_begin()];
+    pointers_[layout_.lm_head_id()] =
         pointers_[file.header().lm_head_target_id];
-    if (pointers_[model::kLmHeadLogicalId] !=
+    if (pointers_[layout_.lm_head_id()] !=
         pointers_[model::kEmbeddingPhysicalId]) {
       fail("weight arena", "tied LM head does not alias the embedding");
     }
@@ -256,11 +164,20 @@ class WeightArena {
     }
     return pointers_[id];
   }
-  const mtp_target::Weights& pointers() const { return pointers_; }
+  const auto& pointers() const { return pointers_; }
+  const model::Layout& layout() const { return layout_; }
+  mtp_target::Weights mtp_pointers() const {
+    if (!layout_.supports_mtp())
+      fail("MTP", "MTP requires at least one local and one global layer");
+    return pointers_;
+  }
+  const std::array<const float*, 48>& assistant_scales() const { return assistant_scales_; }
   const gewell::nvfp4::Weights& native_weights() const { return native_weights_; }
   bool has_native() const { return native_count_ != 0; }
   bool has_fp8() const { return fp8_count_ != 0; }
   bool has_vision() const { return vision_ != nullptr; }
+  std::size_t vision_bytes() const { return vision_ ? vision_->size() : 0; }
+  bool vision_is_w8() const { return vision_format_ == model::kVisionW8Format; }
   const gewell::fp8::Weights& fp8_weights() const { return fp8_weights_; }
   const BFloat16* projection_pointer(std::size_t id) const {
     return native_weights_.at(id).data || fp8_weights_.at(id).data ? nullptr : pointer(id);
@@ -278,6 +195,62 @@ class WeightArena {
   }
 
  private:
+  std::unique_ptr<DeviceAllocation> load_assistant(const std::string& path) {
+    const std::string fmt = gewell::component::safetensors_format(path);
+    const bool is_w8 = (fmt == model::kAssistantW8Format);
+    if (!fmt.empty() && fmt != "pt" && !is_w8) {
+      fail("MTP", "unsupported assistant safetensors format: " + fmt);
+    }
+    assistant_format_ = is_w8 ? fmt : "bf16";
+    const auto specs = is_w8 ? model::assistant_w8_specs()
+                             : model::component_specs(model::Component::assistant);
+    gewell::component::File file(path, specs);
+    auto allocation = std::make_unique<DeviceAllocation>(file.device_bytes());
+    auto* base = static_cast<std::uint8_t*>(allocation->data());
+    check_cuda(cudaMemset(base, 0, allocation->size()), "zero assistant weight padding");
+    std::size_t offset = 0;
+    assistant_scales_.fill(nullptr);
+    for (const auto& tensor : file.tensors()) {
+      check_cuda(cudaMemcpy(base + offset, tensor.data, tensor.bytes, cudaMemcpyHostToDevice),
+                 "copy assistant weights");
+      const std::size_t slot = tensor.physical_id - model::kAssistantEmbeddingPhysicalId;
+      if (tensor.dtype == gewell::component::DType::f32) {
+        assistant_scales_.at(slot) = reinterpret_cast<const float*>(base + offset);
+      } else {
+        pointers_[layout_.text_tensor_count() + tensor.physical_id - model::kTextPhysicalTensorCount] =
+            reinterpret_cast<const BFloat16*>(base + offset);
+      }
+      offset += model::align_up(tensor.bytes, model::kStorageAlignment);
+    }
+    return allocation;
+  }
+
+  std::unique_ptr<DeviceAllocation> load_vision(const std::string& path) {
+    const std::string fmt = gewell::component::safetensors_format(path);
+    const bool is_w8 = (fmt == model::kVisionW8Format);
+    if (!fmt.empty() && fmt != "pt" && !is_w8) {
+      fail("vision", "unsupported vision safetensors format: " + fmt);
+    }
+    vision_format_ = is_w8 ? fmt : "bf16";
+    const auto specs = is_w8 ? model::vision_w8_specs()
+                             : model::component_specs(model::Component::vision);
+    gewell::component::File file(path, specs);
+    auto allocation = std::make_unique<DeviceAllocation>(file.device_bytes());
+    auto* base = static_cast<std::uint8_t*>(allocation->data());
+    check_cuda(cudaMemset(base, 0, allocation->size()), "zero vision weight padding");
+    std::size_t offset = 0;
+    for (const auto& tensor : file.tensors()) {
+      check_cuda(cudaMemcpy(base + offset, tensor.data, tensor.bytes, cudaMemcpyHostToDevice),
+                 "copy vision weights");
+      if (tensor.dtype != gewell::component::DType::f32) {
+        pointers_[layout_.text_tensor_count() + tensor.physical_id - model::kTextPhysicalTensorCount] =
+            reinterpret_cast<const BFloat16*>(base + offset);
+      }
+      offset += model::align_up(tensor.bytes, model::kStorageAlignment);
+    }
+    return allocation;
+  }
+
   std::unique_ptr<DeviceAllocation> load_component(const std::string& path, model::Component component) {
     gewell::component::File file(path, model::component_specs(component));
     auto allocation = std::make_unique<DeviceAllocation>(file.device_bytes());
@@ -287,16 +260,25 @@ class WeightArena {
     for (const auto& tensor : file.tensors()) {
       check_cuda(cudaMemcpy(base + offset, tensor.data, tensor.bytes, cudaMemcpyHostToDevice),
                  "copy component weights");
-      pointers_[tensor.physical_id] = reinterpret_cast<const BFloat16*>(base + offset);
+      pointers_[layout_.text_tensor_count() + tensor.physical_id - model::kTextPhysicalTensorCount] = reinterpret_cast<const BFloat16*>(base + offset);
       offset += model::align_up(tensor.bytes, model::kStorageAlignment);
     }
     return allocation;
   }
 
+  static std::size_t checked_payload_bytes(const artifact::ArtifactFile& file,
+                                            const std::string& assistant_path) {
+    if (!assistant_path.empty() && !file.layout().supports_mtp())
+      fail("MTP", "assistant weights require at least one local and one global layer; omit --assistant");
+    return static_cast<std::size_t>(file.header().payload_bytes);
+  }
+  model::Layout layout_;
   DeviceAllocation allocation_;
   std::unique_ptr<DeviceAllocation> assistant_, vision_;
+  std::array<const float*, 48> assistant_scales_{};
+  std::string assistant_format_, vision_format_;
   std::unique_ptr<DeviceAllocation> fp8_channel_scales_;
-  std::array<const BFloat16*, model::kLogicalTensorCount> pointers_{};
+  std::vector<const BFloat16*> pointers_;
   gewell::nvfp4::Weights native_weights_{};
   std::uint32_t native_count_{};
   gewell::fp8::Weights fp8_weights_{};

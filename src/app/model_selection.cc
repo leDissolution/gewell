@@ -17,7 +17,7 @@ ModelKind artifact_model(const std::string& path) {
   const std::string value(magic.data(), magic.size());
   if ((value == "G4A4BF16" || value == "G4A4MIX1")) return ModelKind::gemma4_26b_a4b;
   if (value == std::string("GEWBF16\0",8) || value == std::string("GEWNVF4\0",8) ||
-      value == std::string("GEWMIX1\0",8)) return ModelKind::gemma4_31b;
+      value == std::string("GEWMIX1\0",8) || value == std::string("GEWG32\0\0",8)) return ModelKind::gemma4_31b;
   throw std::runtime_error("unsupported model artifact: " + path);
 }
 ModelKind serving_model(const std::string& directory) {
@@ -26,7 +26,7 @@ ModelKind serving_model(const std::string& directory) {
   const auto& format = manifest.at("format");
   if ((format == "gemma4-26b-a4b-bf16-v1" || format == "gemma4-26b-a4b-mixed-v1")) return ModelKind::gemma4_26b_a4b;
   if (format == "gemma4-31b-bf16-v4" || format == "gemma4-31b-nvfp4-w4a4-v2" ||
-      format == "gemma4-31b-mixed-v2") return ModelKind::gemma4_31b;
+      format == "gemma4-31b-mixed-v2" || format == "gemma4-31b-g32-v1") return ModelKind::gemma4_31b;
   throw std::runtime_error("unsupported serving model format");
 }
 const text::TextContract& text_contract(ModelKind model) {

@@ -47,9 +47,9 @@ int main(int argc, char** argv) {
     return binary
 
 
-def write_sparse_metadata(path, source_identity, *, packed=True, selection=None):
+def write_sparse_metadata(path, source_identity, *, packed=True, selection=None, specs=None):
     """Allocate only metadata/global scales; tensor payload hashes are not scanned."""
-    specs = bf16.expected_tensor_specs()
+    specs = bf16.expected_tensor_specs() if specs is None else specs
     entries = []
     cursor = bf16.data_offset_for_count(len(specs))
     for spec in specs:

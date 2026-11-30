@@ -14,7 +14,7 @@ from tools.bf16_artifact import (
     HEADER_BYTES,
     HEADER_HASH_OFFSET,
     HEADER_USED_BYTES,
-    LM_HEAD_LOGICAL_ID,
+    lm_head_logical_id,
     ArtifactError,
     Role,
     SourceTensor,
@@ -191,7 +191,7 @@ def _write_tiny_manifest_bundle(directory: Path):
             "payload_bytes": written.header.payload_bytes,
             "target": "sm_120a",
         },
-        "aliases": [{"logical_id": LM_HEAD_LOGICAL_ID, "name": "lm_head.weight",
+        "aliases": [{"logical_id": lm_head_logical_id(len(specs)), "name": "lm_head.weight",
                      "target": "embed_tokens.weight", "target_physical_id": 0}],
         "serving": serving_metadata(SERVING_ASSET_BYTES),
         "source": {

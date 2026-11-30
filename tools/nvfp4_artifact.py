@@ -71,11 +71,11 @@ def tensor_bytes(spec: TensorSpec, storage: StorageType) -> int:
     if storage == StorageType.BF16:
         return spec.byte_length
     if storage == StorageType.FP8_W8A8:
-        require(spec.role in TARGET_ROLES and 0 <= spec.layer < 60 and len(spec.shape) == 2,
+        require(spec.role in TARGET_ROLES and spec.layer >= 0 and len(spec.shape) == 2,
                 f"FP8 storage is only supported for target text projections: {spec.name}")
         return fp8_packed_bytes(*spec.shape) + 8
     require(storage == StorageType.NVFP4_W4A4 and spec.role in TARGET_ROLES and
-            0 <= spec.layer < 60 and len(spec.shape) == 2,
+            spec.layer >= 0 and len(spec.shape) == 2,
             f"NVFP4 storage is only supported for target text projections: {spec.name}")
     return packed_bytes(*spec.shape) + scale_bytes(*spec.shape) + 8
 
@@ -90,6 +90,7 @@ def parse_mask(text: str, specs: Sequence[TensorSpec], *,
     require(len(text.encode()) <= 1024 * 1024, "mask exceeds 1 MiB")
     selected = list(initial) if initial is not None else [StorageType.BF16] * len(specs)
     require(len(selected) == len(specs), "initial mask length mismatch")
+    layers = {spec.layer for spec in specs if spec.layer >= 0}
     roles = {bf16.ROLE_NAMES[role]: role for role in TARGET_ROLES}
     for line_number, raw in enumerate(text.splitlines(), 1):
         tokens = raw.partition("#")[0].split()
@@ -103,9 +104,9 @@ def parse_mask(text: str, specs: Sequence[TensorSpec], *,
                  "fp8_w8a8": StorageType.FP8_W8A8}
         require(dtype in types, f"{label}: unsupported native artifact type {dtype}")
         storage = types[dtype]
-        require(layer == "*" or (layer.isascii() and layer.isdecimal() and 0 <= int(layer) < 60),
-                f"{label}: layer must be * or an integer in [0, 59]")
-        matches = [i for i, spec in enumerate(specs) if spec.role == roles[projection] and 0 <= spec.layer < 60
+        require(layer == "*" or (layer.isascii() and layer.isdecimal() and int(layer) in layers),
+                f"{label}: layer must be * or an index in the model layout")
+        matches = [i for i, spec in enumerate(specs) if spec.role == roles[projection] and spec.layer >= 0
                    and (layer == "*" or spec.layer == int(layer))]
         require(bool(matches), f"{label}: projection does not exist for selected layer")
         for i in matches:
@@ -158,7 +159,7 @@ def encode_header(*, tensor_count: int, data_offset: int, logical_bytes: int,
         tensor_count, tensor_count + 1, 1, bf16.ALIGNMENT,
         bf16.SCALAR_TYPE_BF16_LE, bf16.LAYOUT_C_ORDER, bf16.TARGET_SM120A,
         bf16.HEADER_BYTES, data_offset, logical_bytes, payload_bytes, file_bytes,
-        bf16.LM_HEAD_LOGICAL_ID, bf16.EMBED_PHYSICAL_ID,
+        bf16.lm_head_logical_id(tensor_count), bf16.EMBED_PHYSICAL_ID,
         bytes(32), bytes(40), config_sha256, index_sha256, table_sha256,
         payload_sha256, b"\0" * 32))
     raw.extend(b"\0" * (bf16.HEADER_BYTES - len(raw)))

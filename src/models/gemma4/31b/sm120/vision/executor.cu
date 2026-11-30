@@ -5,6 +5,8 @@
 #include "gewell/models/gemma4/31b/component_weights.h"
 #include "gewell/models/gemma4/26b_a4b/component_weights.h"
 #include "gewell/vision_primitives.h"
+#include "models/gemma4/31b/g32/fused_prep.cuh"
+#include "models/gemma4/31b/g32/projection.h"
 
 #include <cublasLt.h>
 
@@ -42,22 +44,170 @@ constexpr std::size_t align_up(std::size_t value, std::size_t alignment) {
 
 struct WeightLayout {
   std::array<std::size_t, gemma4_26b_a4b::kVisionTensorCount> offsets{};
+  std::array<std::size_t, gemma4_26b_a4b::kVisionTensorCount> scale_offsets{};
   std::size_t bytes{};
 };
 
-WeightLayout weight_layout(vision_engine::Model selected) {
+WeightLayout weight_layout(vision_engine::Model selected, WeightFormat format) {
   static_cast<void>(vision_engine::output_width(selected));
+  if (format == WeightFormat::w8_h128 && selected != vision_engine::Model::gemma4_31b) {
+    fail("vision weight layout", "w8_h128 vision weights are only supported for gemma4_31b");
+  }
   const auto specs = selected == vision_engine::Model::gemma4_26b_a4b
       ? gemma4_26b_a4b::vision_tensor_specs()
-      : model::component_specs(model::Component::vision);
+      : (format == WeightFormat::w8_h128 ? model::vision_w8_specs()
+                                         : model::component_specs(model::Component::vision));
   WeightLayout layout;
+  layout.scale_offsets.fill(std::numeric_limits<std::size_t>::max());
   for (std::size_t i = 0; i < specs.size(); ++i) {
-    layout.offsets[i] = layout.bytes;
-    std::size_t bytes = sizeof(BFloat16);
-    for (const auto dimension : specs[i].shape) bytes *= dimension;
-    layout.bytes += align_up(bytes, 4096);
+    const auto& spec = specs[i];
+    const std::size_t slot = format == WeightFormat::w8_h128
+        ? (spec.physical_id - model::kVisionPatchProjectionPhysicalId)
+        : i;
+    if (spec.dtype == component::DType::f32) {
+      layout.scale_offsets.at(slot) = layout.bytes;
+    } else {
+      layout.offsets.at(slot) = layout.bytes;
+    }
+    layout.bytes += align_up(spec.byte_count(), 4096);
   }
   return layout;
+}
+
+__device__ __forceinline__ float rotate128_block(float v, float* smem) {
+  const int t = threadIdx.x;
+  const int lane = t & 31;
+  {
+    const int digit = lane & 3;
+    const int base = lane - digit;
+    float sum = 0.0F;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float s = __shfl_sync(0xffffffffu, v, base + j);
+      sum += (j == 3 - digit ? -s : s);
+    }
+    v = __fmul_rn(sum, 0.5F);
+  }
+  {
+    const int digit = (lane >> 2) & 3;
+    const int base = lane - digit * 4;
+    float sum = 0.0F;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float s = __shfl_sync(0xffffffffu, v, base + j * 4);
+      sum += (j == 3 - digit ? -s : s);
+    }
+    v = __fmul_rn(sum, 0.5F);
+  }
+  smem[t] = v;
+  __syncthreads();
+  {
+    const int digit = (t >> 4) & 3;
+    const int base = t - digit * 16;
+    float sum = 0.0F;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+      sum += (j == 3 - digit ? -smem[base + j * 16] : smem[base + j * 16]);
+    __syncthreads();
+    smem[t] = __fmul_rn(sum, 0.5F);
+    __syncthreads();
+  }
+  {
+    const float a = smem[t & 63];
+    const float b = smem[(t & 63) + 64];
+    const float sum = (t < 64) ? (a + b) : (a - b);
+    __syncthreads();
+    return __fmul_rn(sum, 0.70710678118654752440F);
+  }
+}
+
+__device__ __forceinline__ float block_max_128(float maximum, float* warp_max) {
+  const int t = threadIdx.x;
+  const int lane = t & 31;
+  const int warp = t >> 5;
+  #pragma unroll
+  for (int step = 16; step; step >>= 1)
+    maximum = fmaxf(maximum, __shfl_down_sync(0xffffffffu, maximum, step));
+  if (!lane) warp_max[warp] = maximum;
+  __syncthreads();
+  if (warp == 0) {
+    float wm = lane < 4 ? warp_max[lane] : 0.0F;
+    #pragma unroll
+    for (int step = 2; step; step >>= 1)
+      wm = fmaxf(wm, __shfl_down_sync(0xffffffffu, wm, step));
+    if (!lane) warp_max[0] = wm;
+  }
+  __syncthreads();
+  return warp_max[0];
+}
+
+__global__ void rotate_h128_quantize_1152_kernel(
+    const BFloat16* __restrict__ input, signed char* __restrict__ codes,
+    float* __restrict__ scales) {
+  constexpr int K = 1152;
+  constexpr int CHUNKS = K / 128;
+  __shared__ float smem[128];
+  const int t = threadIdx.x;
+  const std::size_t row_off = std::size_t(blockIdx.x) * K;
+  const BFloat16* in_row = input + row_off;
+
+  float vals[CHUNKS];
+  float maximum = 0.0F;
+  #pragma unroll
+  for (int j = 0; j < CHUNKS; ++j) {
+    const float v = __bfloat162float(in_row[j * 128 + t]);
+    const BFloat16 rot = __float2bfloat16_rn(rotate128_block(v, smem));
+    const float rf = __bfloat162float(rot);
+    vals[j] = rf;
+    maximum = fmaxf(maximum, fabsf(rf));
+  }
+  const float row_max = block_max_128(maximum, smem);
+  const float scale = row_max == 0.0F ? 1.0F
+      : fmaxf(float(double(row_max) / 127.0), __int_as_float(1));
+  if (!t) scales[blockIdx.x] = scale;
+  const float inv_scale = __fdiv_rn(1.0F, scale);
+  const bool fast_ok = isfinite(inv_scale) && inv_scale > 0.0F;
+  signed char* out_q = codes + row_off;
+  #pragma unroll
+  for (int j = 0; j < CHUNKS; ++j)
+    out_q[j * 128 + t] = gemma4_31b::g32::quantize_elem_a8(vals[j], scale, inv_scale, fast_ok);
+}
+
+__global__ void gelu_pad_rotate_h256_quantize_4352_kernel(
+    const BFloat16* __restrict__ gate, const BFloat16* __restrict__ up,
+    signed char* __restrict__ codes, float* __restrict__ scales) {
+  constexpr int K_IN = 4304;
+  constexpr int K_PAD = 4352;
+  constexpr int CHUNKS = K_PAD / 256;
+  __shared__ float smem[256];
+  const int t = threadIdx.x;
+  const std::size_t in_off = std::size_t(blockIdx.x) * K_IN;
+  const std::size_t out_off = std::size_t(blockIdx.x) * K_PAD;
+
+  float vals[CHUNKS];
+  float maximum = 0.0F;
+  #pragma unroll
+  for (int j = 0; j < CHUNKS; ++j) {
+    const int idx = j * 256 + t;
+    const float v = idx < K_IN
+        ? gemma4_31b::g32::gelu_tanh_mul_bf16(
+              __bfloat162float(gate[in_off + idx]), __bfloat162float(up[in_off + idx]))
+        : 0.0F;
+    const BFloat16 rot = __float2bfloat16_rn(gemma4_31b::g32::rotate256_block(v, smem));
+    const float rf = __bfloat162float(rot);
+    vals[j] = rf;
+    maximum = fmaxf(maximum, fabsf(rf));
+  }
+  const float row_max = gemma4_31b::g32::block_max_256(maximum, smem);
+  const float scale = row_max == 0.0F ? 1.0F
+      : fmaxf(float(double(row_max) / 127.0), __int_as_float(1));
+  if (!t) scales[blockIdx.x] = scale;
+  const float inv_scale = __fdiv_rn(1.0F, scale);
+  const bool fast_ok = isfinite(inv_scale) && inv_scale > 0.0F;
+  signed char* out_q = codes + out_off;
+  #pragma unroll
+  for (int j = 0; j < CHUNKS; ++j)
+    out_q[j * 256 + t] = gemma4_31b::g32::quantize_elem_a8(vals[j], scale, inv_scale, fast_ok);
 }
 
 struct AddressRange {
@@ -195,11 +345,18 @@ struct LayerWeights {
   const BFloat16* up_proj{};
   const BFloat16* down_proj{};
   const BFloat16* post_feedforward_norm{};
+  const float* q_scale{};
+  const float* k_scale{};
+  const float* v_scale{};
+  const float* o_scale{};
+  const float* gate_scale{};
+  const float* up_scale{};
+  const float* down_scale{};
 };
 
 class ScratchLayout {
  public:
-  explicit ScratchLayout(std::uint32_t patch_rows) {
+  explicit ScratchLayout(std::uint32_t patch_rows, WeightFormat format = WeightFormat::bf16) {
     const std::size_t hidden_bytes =
         static_cast<std::size_t>(patch_rows) * model::kVisionHiddenSize *
         sizeof(BFloat16);
@@ -219,7 +376,12 @@ class ScratchLayout {
     value = take(hidden_bytes);
     gate = take(mlp_bytes);
     up = take(mlp_bytes);
-    product = take(mlp_bytes);
+    if (format == WeightFormat::w8_h128) {
+      q_act = take(static_cast<std::size_t>(patch_rows) * model::kVisionMlpPaddedSize);
+      q_scales = take(static_cast<std::size_t>(patch_rows) * sizeof(float));
+    } else {
+      product = take(mlp_bytes);
+    }
     pooled = take(pool_bytes);
     bytes = align_up(cursor_, kScratchAlignment);
   }
@@ -234,6 +396,8 @@ class ScratchLayout {
   std::size_t gate{};
   std::size_t up{};
   std::size_t product{};
+  std::size_t q_act{};
+  std::size_t q_scales{};
   std::size_t pooled{};
   std::size_t bytes{};
 
@@ -257,18 +421,19 @@ static_assert(static_cast<std::size_t>(model::kVisionHeadCount) *
 
 }  // namespace
 
-std::size_t vision_weight_slice_bytes(vision_engine::Model selected) {
-  return weight_layout(selected).bytes;
+std::size_t vision_weight_slice_bytes(vision_engine::Model selected, WeightFormat format) {
+  return weight_layout(selected, format).bytes;
 }
 
 class VisionExecutor::Impl {
  public:
   Impl(vision_engine::Model selected, VisionWeightSlice weights, std::uint32_t soft_token_count)
       : selected_(selected), output_width_(vision_engine::output_width(selected)),
-        layout_(weight_layout(selected)), weights_(checked_weights(weights, layout_.bytes)),
+        layout_(weight_layout(selected, weights.format)),
+        weights_(checked_weights(weights, layout_.bytes)),
         soft_token_count_(soft_token_count),
         patch_rows_(checked_patch_rows(soft_token_count)),
-        scratch_(patch_rows_),
+        scratch_(patch_rows_, weights.format),
         patch_plan_(patch_rows_, model::kVisionPatchWidth,
                     model::kVisionHiddenSize),
         hidden_plan_(patch_rows_, model::kVisionHiddenSize,
@@ -298,7 +463,7 @@ class VisionExecutor::Impl {
     bridge_.set_rows(soft_token_count);
     soft_token_count_ = soft_token_count;
     patch_rows_ = patch_rows;
-    scratch_ = ScratchLayout(patch_rows);
+    scratch_ = ScratchLayout(patch_rows, weights_.format);
   }
 
   void run(const vision_engine::PrefillRequest& request, void* scratch_device,
@@ -333,8 +498,25 @@ class VisionExecutor::Impl {
     BFloat16* const gate = at<BFloat16>(base, scratch_.gate);
     BFloat16* const up = at<BFloat16>(base, scratch_.up);
     BFloat16* const product = at<BFloat16>(base, scratch_.product);
+    signed char* const q_act = at<signed char>(base, scratch_.q_act);
+    float* const q_scales = at<float>(base, scratch_.q_scales);
     float* const pooled = at<float>(base, scratch_.pooled);
     const auto* const positions = request.image.position_ids_device;
+    const bool use_w8 = (weights_.format == WeightFormat::w8_h128);
+
+    const auto prep_h128 = [q_act, q_scales, stream](const BFloat16* src, std::uint32_t rows) {
+      rotate_h128_quantize_1152_kernel<<<rows, 128, 0, stream>>>(src, q_act, q_scales);
+      const cudaError_t status = cudaGetLastError();
+      if (status != cudaSuccess) fail("vision H128 prep", cudaGetErrorString(status));
+    };
+    const auto run_w8 = [q_act, q_scales, stream](
+        const BFloat16* w_ptr, const float* w_scale, BFloat16* dst,
+        std::uint32_t m, std::uint32_t n, std::uint32_t k) {
+      gemma4_31b::g32::project_w8(
+          q_act, reinterpret_cast<const unsigned char*>(w_ptr),
+          q_scales, w_scale, dst, nullptr,
+          static_cast<int>(m), static_cast<int>(n), static_cast<int>(k), stream);
+    };
 
     capture(captures, "input.pixel_values",
             request.image.patch_values_device, CaptureDType::u8,
@@ -359,30 +541,70 @@ class VisionExecutor::Impl {
       primitives::rms_norm(h0, weight.input_norm, h1, patch_rows_,
                            model::kVisionHiddenSize, 1.0e-6F, stream);
 
-      project_norm_and_rope(h1, weight.q_proj, weight.q_norm, raw, h2, query,
-                            positions, stream);
-      project_norm_and_rope(h1, weight.k_proj, weight.k_norm, raw, h2, key,
-                            positions, stream);
-      hidden_plan_.run(linear_handle_.get(), h1, weight.v_proj, raw, stream);
+      if (use_w8) {
+        prep_h128(h1, patch_rows_);
+        run_w8(weight.q_proj, weight.q_scale, raw,
+               patch_rows_, model::kVisionHiddenSize, model::kVisionHiddenSize);
+        primitives::rms_norm(raw, weight.q_norm, h2,
+                             patch_rows_ * model::kVisionHeadCount,
+                             model::kVisionHeadSize, 1.0e-6F, stream);
+        vision::apply_2d_rope_transpose(h2, positions, query, patch_rows_, stream);
+
+        run_w8(weight.k_proj, weight.k_scale, raw,
+               patch_rows_, model::kVisionHiddenSize, model::kVisionHiddenSize);
+        primitives::rms_norm(raw, weight.k_norm, h2,
+                             patch_rows_ * model::kVisionHeadCount,
+                             model::kVisionHeadSize, 1.0e-6F, stream);
+        vision::apply_2d_rope_transpose(h2, positions, key, patch_rows_, stream);
+
+        run_w8(weight.v_proj, weight.v_scale, raw,
+               patch_rows_, model::kVisionHiddenSize, model::kVisionHiddenSize);
+      } else {
+        project_norm_and_rope(h1, weight.q_proj, weight.q_norm, raw, h2, query,
+                              positions, stream);
+        project_norm_and_rope(h1, weight.k_proj, weight.k_norm, raw, h2, key,
+                              positions, stream);
+        hidden_plan_.run(linear_handle_.get(), h1, weight.v_proj, raw, stream);
+      }
       primitives::rms_norm_unscaled(raw, h2,
                                     patch_rows_ * model::kVisionHeadCount,
                                     model::kVisionHeadSize, 1.0e-6F, stream);
       vision::token_heads_to_head_tokens(h2, value, patch_rows_, stream);
 
       vision::full_attention(query, key, value, raw, patch_rows_, stream);
-      hidden_plan_.run(linear_handle_.get(), raw, weight.o_proj, h2, stream);
+      if (use_w8) {
+        prep_h128(raw, patch_rows_);
+        run_w8(weight.o_proj, weight.o_scale, h2,
+               patch_rows_, model::kVisionHiddenSize, model::kVisionHiddenSize);
+      } else {
+        hidden_plan_.run(linear_handle_.get(), raw, weight.o_proj, h2, stream);
+      }
       primitives::rms_norm(h2, weight.post_attention_norm, h1, patch_rows_,
                            model::kVisionHiddenSize, 1.0e-6F, stream);
       primitives::residual_add(h0, h1, h2, hidden_elements, stream);
 
       primitives::rms_norm(h2, weight.pre_feedforward_norm, h1, patch_rows_,
                            model::kVisionHiddenSize, 1.0e-6F, stream);
-      hidden_to_mlp_.run(linear_handle_.get(), h1, weight.gate_proj, gate,
-                         stream);
-      hidden_to_mlp_.run(linear_handle_.get(), h1, weight.up_proj, up, stream);
-      primitives::gelu_tanh_multiply(gate, up, product, mlp_elements, stream);
-      mlp_to_hidden_.run(linear_handle_.get(), product, weight.down_proj, h0,
-                         stream);
+      if (use_w8) {
+        prep_h128(h1, patch_rows_);
+        run_w8(weight.gate_proj, weight.gate_scale, gate,
+               patch_rows_, model::kVisionMlpSize, model::kVisionHiddenSize);
+        run_w8(weight.up_proj, weight.up_scale, up,
+               patch_rows_, model::kVisionMlpSize, model::kVisionHiddenSize);
+        gelu_pad_rotate_h256_quantize_4352_kernel<<<patch_rows_, 256, 0, stream>>>(
+            gate, up, q_act, q_scales);
+        const cudaError_t status = cudaGetLastError();
+        if (status != cudaSuccess) fail("vision H256 GELU prep", cudaGetErrorString(status));
+        run_w8(weight.down_proj, weight.down_scale, h0,
+               patch_rows_, model::kVisionHiddenSize, model::kVisionMlpPaddedSize);
+      } else {
+        hidden_to_mlp_.run(linear_handle_.get(), h1, weight.gate_proj, gate,
+                           stream);
+        hidden_to_mlp_.run(linear_handle_.get(), h1, weight.up_proj, up, stream);
+        primitives::gelu_tanh_multiply(gate, up, product, mlp_elements, stream);
+        mlp_to_hidden_.run(linear_handle_.get(), product, weight.down_proj, h0,
+                           stream);
+      }
       primitives::rms_norm(h0, weight.post_feedforward_norm, h1, patch_rows_,
                            model::kVisionHiddenSize, 1.0e-6F, stream);
       primitives::residual_add(h2, h1, h0, hidden_elements, stream);
@@ -411,9 +633,16 @@ class VisionExecutor::Impl {
                                   model::kVisionHiddenSize, 1.0e-6F, stream);
     capture(captures, "vision.bridge_norm", h2, CaptureDType::bf16,
             soft_token_count_, model::kVisionHiddenSize, stream);
-    bridge_.run(linear_handle_.get(), h2, projection_,
-                static_cast<BFloat16*>(request.soft_features_bf16_device),
-                stream);
+    if (use_w8) {
+      prep_h128(h2, soft_token_count_);
+      run_w8(projection_, projection_scale_,
+             static_cast<BFloat16*>(request.soft_features_bf16_device),
+             soft_token_count_, output_width_, model::kVisionHiddenSize);
+    } else {
+      bridge_.run(linear_handle_.get(), h2, projection_,
+                  static_cast<BFloat16*>(request.soft_features_bf16_device),
+                  stream);
+    }
     capture(captures, "vision.soft_features",
             request.soft_features_bf16_device, CaptureDType::bf16,
             soft_token_count_, output_width_, stream);
@@ -452,6 +681,13 @@ class VisionExecutor::Impl {
     return reinterpret_cast<const BFloat16*>(base + layout_.offsets.at(id));
   }
 
+  const float* scale(std::size_t id) const {
+    const std::size_t off = layout_.scale_offsets.at(id);
+    if (off == std::numeric_limits<std::size_t>::max()) return nullptr;
+    const auto* base = reinterpret_cast<const std::uint8_t*>(weights_.base);
+    return reinterpret_cast<const float*>(base + off);
+  }
+
   void bind_weights() {
     namespace ids = gemma4_26b_a4b;
     patch_projection_ = weight(ids::kVisionPatchProjectionId);
@@ -462,11 +698,14 @@ class VisionExecutor::Impl {
           weight(base), weight(base + 1), weight(base + 2), weight(base + 3),
           weight(base + 4), weight(base + 5), weight(base + 6), weight(base + 7),
           weight(base + 8), weight(base + 9), weight(base + 10), weight(base + 11),
-          weight(base + 12)};
+          weight(base + 12),
+          scale(base + 1), scale(base + 2), scale(base + 3), scale(base + 6),
+          scale(base + 9), scale(base + 10), scale(base + 11)};
     }
     std_bias_ = weight(ids::kVisionStdBiasId);
     std_scale_ = weight(ids::kVisionStdScaleId);
     projection_ = weight(ids::kVisionProjectionId);
+    projection_scale_ = scale(ids::kVisionProjectionId);
   }
 
   void validate_scratch_ranges(const vision_engine::PrefillRequest& request,
@@ -554,6 +793,7 @@ class VisionExecutor::Impl {
   const BFloat16* std_bias_{};
   const BFloat16* std_scale_{};
   const BFloat16* projection_{};
+  const float* projection_scale_{};
 };
 
 VisionExecutor::VisionExecutor(vision_engine::Model selected, VisionWeightSlice weights,

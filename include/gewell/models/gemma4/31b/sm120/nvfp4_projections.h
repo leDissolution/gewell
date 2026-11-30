@@ -1,10 +1,10 @@
 #pragma once
 
-#include "gewell/models/gemma4/31b/model.h"
+#include "gewell/models/gemma4/31b/layout.h"
 #include "gewell/nvfp4_linear.h"
 #include "gewell/nvfp4_policy.h"
 
-#include <array>
+#include <vector>
 #include <map>
 #include <memory>
 #include <set>
@@ -14,7 +14,7 @@
 
 namespace gewell::nvfp4 {
 
-using Weights = std::array<Weight, gemma4_31b::kLogicalTensorCount>;
+using Weights = std::vector<Weight>;
 
 // The loader joins packed rows and their 128-row scale tiles in place. A
 // shared input quantization and GEMM alpha require identical global scales.
@@ -36,10 +36,11 @@ inline Weight gate_up_weight(Weight gate, Weight up) {
 class ProjectionPlans {
  public:
   ProjectionPlans(cublasLtHandle_t handle, const Weights& weights,
-                  ActivationPolicy policy = ActivationPolicy::always)
+                  ActivationPolicy policy = ActivationPolicy::always,
+                  const gemma4_31b::Layout& layout = gemma4_31b::standard_layout())
       : handle_(handle), policy_(policy) {
-    for (std::size_t id = 0; id < gemma4_31b::kPhysicalTensorCount; ++id) {
-      const auto& spec = gemma4_31b::kPhysicalTensors[id];
+    for (std::size_t id = 0; id < layout.specs().size(); ++id) {
+      const auto& spec = layout.specs()[id];
       if (weights[id].data)
         shapes_.emplace(spec.shape.dimensions[1], spec.shape.dimensions[0]);
       if (spec.role == gemma4_31b::TensorRole::gate_proj &&

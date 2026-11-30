@@ -415,6 +415,10 @@ void causal_gqa_attention_cached_chunk_tensor_impl(
     std::uint32_t cache_capacity, void* scratch,
     BFloat16* context_token_major, cudaStream_t stream, kv_cache::Format format,
     Fp8Attention* fp8, std::uint32_t image_begin = 0, std::uint32_t image_end = 0) {
+#ifdef GEWELL_BF16_ATTENTION_ONLY
+  // Ampere supports FP8 cache storage via conversion, but not FP8 matmuls.
+  if (fp8) fail("tensor attention", "this target supports BF16 compute only");
+#endif
   static_assert(gemma4_31b::kQueryHeadCount % KvHeads == 0);
   static_assert((CacheLayout != TensorCacheLayout::compact_global &&
                  CacheLayout != TensorCacheLayout::paged_compact_global) ||
@@ -472,7 +476,9 @@ void causal_gqa_attention_cached_chunk_tensor_impl(
       check_cuda(cudaGetLastError(), "tensor attention Q gather kernel launch");
       query = staged_query;
     }
+#ifndef GEWELL_BF16_ATTENTION_ONLY
     if (fp8) fp8->prepare(query, query_count, HeadSize, KvHeads, stream);
+#endif
     const std::uint32_t visible_begin =
         Local && query_base >= gemma4_31b::kLocalWindowSize - 1
             ? query_base - (gemma4_31b::kLocalWindowSize - 1)
@@ -537,6 +543,7 @@ void causal_gqa_attention_cached_chunk_tensor_impl(
       const float alpha = 1.0F;
       const float score_beta = 0.0F;
       if (fp8) {
+#ifndef GEWELL_BF16_ATTENTION_ONLY
         if (direct_cache) {
           const CompactGlobalPagedCache contiguous{const_cast<BFloat16*>(key_cache),
               nullptr, cache_capacity, 0, 0, 0, format};
@@ -544,6 +551,7 @@ void causal_gqa_attention_cached_chunk_tensor_impl(
               paged_cache ? *paged_cache : contiguous, global_k_norm_scale,
               base_position, token_count, tile_start, tile_count, scores, stream);
         } else fp8->qk(staged_key, staged_value, tile_count, scores, stream);
+#endif
       } else check_cublas(
           cublasGemmStridedBatchedEx(
               handle, CUBLAS_OP_T, CUBLAS_OP_N, tile_columns, grouped_rows,
@@ -558,12 +566,14 @@ void causal_gqa_attention_cached_chunk_tensor_impl(
       const dim3 state_grid(gemma4_31b::kQueryHeadCount,
                             (query_count + kWarpsPerBlock - 1) / kWarpsPerBlock);
       if (fp8) {
+#ifndef GEWELL_BF16_ATTENTION_ONLY
         tensor_attention_softmax_update_kernel<HeadSize, Local, true, Image>
             <<<state_grid, kThreads, 0, stream>>>(
                 scores, probabilities, numerator, row_maximum, row_denominator,
                 query_base, query_count, tile_start, tile_count, first_tile,
                 fp8->query_scales(), fp8->key_scales(), image_begin, image_end, fp8->value_token_scales(),
                 fp8->value_output_scales());
+#endif
       } else tensor_attention_softmax_update_kernel<HeadSize, Local, false, Image>
           <<<state_grid, kThreads, 0, stream>>>(
               scores, probabilities, numerator, row_maximum, row_denominator,
@@ -574,7 +584,9 @@ void causal_gqa_attention_cached_chunk_tensor_impl(
 
       const float numerator_beta = first_tile ? 0.0F : 1.0F;
       if (fp8) {
+#ifndef GEWELL_BF16_ATTENTION_ONLY
         fp8->pv(probabilities, numerator, first_tile, stream);
+#endif
       } else check_cublas(
           cublasGemmStridedBatchedEx(
               handle, CUBLAS_OP_N, CUBLAS_OP_N, kInner, grouped_rows,

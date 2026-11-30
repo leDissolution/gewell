@@ -10,10 +10,10 @@ kv_cache::PoolConfig compact_pool_config(CompactGeometry geometry, std::size_t g
                                     std::size_t cpu_bytes,
                                     std::size_t index_bytes,
                                     kv_cache::Format local, kv_cache::Format global) {
-  // Every sixth Gemma layer is global. A compact global row stores the 128
+  // A compact global row stores the 128
   // position-dependent K elements followed by the complete V vector. Local
   // rows retain both K and V.
-  if (!geometry.layers || geometry.layers % 6 || !geometry.local_heads ||
+  if (!geometry.layers || !geometry.local_heads ||
       !geometry.global_heads || !geometry.hidden_width)
     throw std::invalid_argument("invalid compact cache geometry");
 
@@ -35,6 +35,13 @@ kv_cache::PoolConfig compact_pool_config(CompactGeometry geometry, std::size_t g
   config.local_bytes_per_token =
       geometry.local_layers() * geometry.local_heads *
       2 * kv_cache::row_bytes(256, local);
+  // The shared ledger tracks both streams even for homogeneous layouts.
+  // Reserve one byte per token for an absent stream, rather than a dummy layer.
+  if (!geometry.global_layers()) config.global_page_bytes = config.global_page_tokens;
+  if (!geometry.local_layers()) {
+    config.local_bytes_per_token = 1;
+    config.local_ring_bytes = config.local_window_tokens;
+  }
   config.terminal_hidden_bytes =
       geometry.hidden_width * 2;
   config.page_table_bytes =
