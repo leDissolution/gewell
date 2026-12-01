@@ -18,7 +18,32 @@ __global__ void copy_terminal_rows(const __grid_constant__ TerminalRows rows,
     destination[index] = source[index];
 }
 
+__global__ void copy_safe_token_kernel(const std::uint32_t* source,
+                                       std::uint32_t* destination,
+                                       mtp_sampling::Status* status) {
+  const std::uint32_t token = *source;
+  if (*status != mtp_sampling::Status::success) {
+    *destination = 0;
+  } else if (token >= model::kVocabSize) {
+    *status = mtp_sampling::Status::invalid_draft_token;
+    *destination = 0;
+  } else {
+    *destination = token;
+  }
+}
+
 }  // namespace
+
+namespace detail {
+
+void launch_copy_safe_token(const std::uint32_t* source,
+                            std::uint32_t* destination,
+                            mtp_sampling::Status* status,
+                            cudaStream_t stream) {
+  copy_safe_token_kernel<<<1, 1, 0, stream>>>(source, destination, status);
+}
+
+}  // namespace detail
 
 static std::unique_ptr<BatchTarget> checked_target(std::unique_ptr<BatchTarget> target) {
   require(target && (target->model()==mtp_assistant::Model::gemma4_31b ||
@@ -299,8 +324,7 @@ BatchOutcome Batch::run(const std::vector<BatchInput>& inputs, cudaStream_t stre
         sample_probability_row(
             probabilities, step, 0, uniforms + step, ids + step + 1,
             sampling, l.sampling_bytes, status, stream);
-        copy_safe_token<<<1, 1, 0, stream>>>(
-            ids + step + 1, ids + step + 1, status);
+        launch_copy_safe_token(ids + step + 1, ids + step + 1, status, stream);
         check(cudaGetLastError(), "guard batch MTP proposal");
       }
       if (!compact_samples.empty())

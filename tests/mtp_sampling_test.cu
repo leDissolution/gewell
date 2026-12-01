@@ -1,4 +1,5 @@
 #include "gewell/mtp_sampling.h"
+#include "models/gemma4/31b/sm120/mtp/cycle_detail.cuh"
 
 #include <cuda_runtime.h>
 
@@ -1492,6 +1493,52 @@ void partitioned_validation_test() {
   std::cout << "mtp_partitioned_validation: normalized_rows_nan_partitions_and_mass_ok\n";
 }
 
+void temperature_only_proposal_guard_test() {
+  // Regression test for temperature-only (no top-p/top-k) non-compact MTP
+  // proposal sampling and its copy_safe_token guard on multi-arch targets.
+  constexpr std::uint32_t vocabulary = 256;
+  Fixture fixture(vocabulary);
+  std::vector<float> raw(vocabulary, -4.0F);
+  raw[17] = 5.0F;
+  raw[42] = 5.2F;
+  raw[99] = 4.8F;
+  const auto host_logits = bf16(raw);
+  Device<__nv_bfloat16> logits(vocabulary);
+  Device<float> probabilities(vocabulary);
+  Device<float> uniform(1);
+  Device<std::uint32_t> token(1);
+  logits.put(host_logits);
+  uniform.put({0.5F});
+
+  fixture.clear();
+  mtp::build_distribution(logits.get(), vocabulary, /*temperature=*/0.8F,
+                          /*top_p=*/1.0F, /*top_k=*/0, probabilities.get(),
+                          fixture.scratch.get(), fixture.bytes,
+                          fixture.status.get());
+  mtp::sample_distribution(probabilities.get(), vocabulary, uniform.get(),
+                           token.get(), fixture.scratch.get(), fixture.bytes,
+                           fixture.status.get());
+  gewell::mtp_cycle::detail::launch_copy_safe_token(
+      token.get(), token.get(), fixture.status.get(), nullptr);
+  check_cuda(cudaGetLastError(), "guard temperature-only MTP proposal");
+  check_cuda(cudaDeviceSynchronize(), "synchronize temperature-only MTP proposal");
+  fixture.success();
+  const std::uint32_t sampled = token.read(1)[0];
+  expect(sampled < vocabulary, "temperature-only MTP proposal out of range");
+
+  // Verify out-of-range draft token is zeroed and flagged by the guard kernel.
+  fixture.clear();
+  token.put({static_cast<std::uint32_t>(gewell::gemma4_31b::kVocabSize)});
+  gewell::mtp_cycle::detail::launch_copy_safe_token(
+      token.get(), token.get(), fixture.status.get(), nullptr);
+  check_cuda(cudaGetLastError(), "guard invalid MTP proposal");
+  check_cuda(cudaDeviceSynchronize(), "synchronize invalid MTP proposal");
+  expect(token.read(1)[0] == 0 &&
+             fixture.status.read(1)[0] == mtp::Status::invalid_draft_token,
+         "guard did not reject out-of-vocabulary draft token");
+  std::cout << "mtp_temperature_only_proposal_guard: ok\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1528,6 +1575,7 @@ int main(int argc, char** argv) {
     verification_cases(true);
     invalid_data_cases(true);
     sequence_distribution_test(true);
+    temperature_only_proposal_guard_test();
     std::cout << "mtp_sampling: PASS\n";
     return 0;
   } catch (const std::exception& error) {

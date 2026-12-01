@@ -276,18 +276,9 @@ inline void verify_probability_rows(
         status, stream);
 }
 
-inline __global__ void copy_safe_token(const std::uint32_t* source,
-                                       std::uint32_t* destination,
-                                       mtp_sampling::Status* status) {
-  const std::uint32_t token = *source;
-  if (*status != mtp_sampling::Status::success) {
-    *destination = 0;
-  } else if (token >= model::kVocabSize) {
-    *status = mtp_sampling::Status::invalid_draft_token;
-    *destination = 0;
-  } else {
-    *destination = token;
-  }
-}
+void launch_copy_safe_token(const std::uint32_t* source,
+                            std::uint32_t* destination,
+                            mtp_sampling::Status* status,
+                            cudaStream_t stream);
 
 }  // namespace gewell::mtp_cycle::detail

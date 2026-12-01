@@ -138,7 +138,7 @@ Outcome Cycle::run(const std::uint32_t* pending,
                          uniforms.size() * sizeof(float), cudaMemcpyHostToDevice,
                          stream),
          "upload MTP cycle uniforms");
-  copy_safe_token<<<1, 1, 0, stream>>>(pending, input_ids, status);
+  launch_copy_safe_token(pending, input_ids, status, stream);
   check(cudaGetLastError(), "copy MTP pending token");
   check(cudaMemsetAsync(output_ids, 0,
                          outcome.tokens.size() * sizeof(std::uint32_t), stream),
@@ -158,8 +158,8 @@ Outcome Cycle::run(const std::uint32_t* pending,
     sample_probability_row(
         draft_probs, index, compact_size, device_uniforms + index, input_ids + index + 1,
         sampling, layout.sampling_bytes, status, stream);
-    copy_safe_token<<<1, 1, 0, stream>>>(input_ids + index + 1,
-                                       input_ids + index + 1, status);
+    launch_copy_safe_token(input_ids + index + 1, input_ids + index + 1,
+                           status, stream);
     check(cudaGetLastError(), "guard MTP sampled proposal");
   }
 
