@@ -1,5 +1,6 @@
 #include "runtime_backend.h"
 #include "batch_execution.cuh"
+#include "steering_bank.cuh"
 #include "vision/prepared_image.h"
 #include "mtp/head.h"
 #include "gewell/runtime/scheduler.h"
@@ -9,11 +10,24 @@ namespace {
 class RuntimeBackend final : public runtime::ExecutionBackend {
  public:
   RuntimeBackend(const WeightArena& weights, const runtime::BatchLimits& limits,
-                 nvfp4::ActivationPolicy policy)
+                 nvfp4::ActivationPolicy policy,
+                 const steering::Library* steering_library = nullptr)
       : weights_(weights), policy_(policy),
         memory_(cache_geometry(weights.layout()), limits.kv_bytes, limits.capacity, limits.mtp_depth, limits.local_kv_format, limits.global_kv_format),
         config_(kv_cache::compact_pool_config(cache_geometry(weights.layout()), memory_.committed_kv_bytes, limits.cpu_bytes, limits.index_bytes, limits.local_kv_format, limits.global_kv_format)),
         execution_(memory_, limits.capacity, limits.mtp_depth) {
+    if (steering_library && !steering_library->empty()) {
+      const std::uint32_t max_rows = std::max<std::uint32_t>(
+          limits.capacity,
+          limits.capacity * (limits.mtp_depth + 1));
+      steering_bank_ = std::make_unique<SteeringBank>(
+          *steering_library,
+          static_cast<std::uint32_t>(weights.layout().layer_count()),
+          max_rows);
+      console::field("steering_vectors", steering_bank_->vector_count());
+      console::field("steering_layer_tensors", steering_bank_->tensor_count());
+      console::field("steering_bytes", steering_bank_->device_bytes());
+    }
     if (limits.mtp_depth && !weights.layout().supports_mtp())
       fail("MTP", "MTP requires at least one local and one global layer");
     if (!limits.mtp_head.path.empty()) {
@@ -157,7 +171,14 @@ class RuntimeBackend final : public runtime::ExecutionBackend {
   }
   void decode_batch(const std::vector<runtime::BatchDecodeInput>& inputs) override {
     previous_probes_.clear();
-    execution_.engine->decode_batch(inputs);
+    std::vector<const primitives::RowSteering*> layer_steering;
+    if (steering_bank_) {
+      std::vector<const std::vector<steering::Term>*> row_terms;
+      row_terms.reserve(inputs.size());
+      for (const auto& input : inputs) row_terms.push_back(input.steering);
+      layer_steering = steering_bank_->prepare(row_terms, execution_.engine->stream());
+    }
+    execution_.engine->decode_batch(inputs, layer_steering);
   }
   std::vector<std::uint32_t> predict_mtp_depths(const std::vector<runtime::MtpDepthInput>& inputs) override {
     std::vector<MtpDepthPrediction> predictions;
@@ -216,7 +237,16 @@ class RuntimeBackend final : public runtime::ExecutionBackend {
           static_cast<BFloat16*>(head_probes_->data()) +
               (proposals.size() - 1) * head_->layers().size() * model::kHiddenSize};
     }
-    auto result = execution_.engine->run_batch_mtp(proposals);
+    std::vector<const primitives::RowSteering*> layer_steering;
+    if (steering_bank_) {
+      std::vector<const std::vector<steering::Term>*> row_terms;
+      for (const auto& input : inputs) {
+        for (std::uint32_t r = 0; r <= input.depth; ++r)
+          row_terms.push_back(input.steering);
+      }
+      layer_steering = steering_bank_->prepare(row_terms, execution_.engine->stream());
+    }
+    auto result = execution_.engine->run_batch_mtp(proposals, layer_steering);
     if (head_) {
       previous_probes_.assign(inputs.size(), {});
       for (std::size_t i = 0; i < inputs.size(); ++i)
@@ -300,6 +330,7 @@ class RuntimeBackend final : public runtime::ExecutionBackend {
   std::unique_ptr<DeviceAllocation> image_features_;
   std::unique_ptr<mtp_head::Head> head_;
   std::unique_ptr<DeviceAllocation> head_probes_;
+  std::unique_ptr<SteeringBank> steering_bank_;
   std::vector<runtime::BatchDecodeInput> previous_probes_;
   float head_threshold_{};
   float head_tail_fraction_{};
@@ -308,7 +339,8 @@ class RuntimeBackend final : public runtime::ExecutionBackend {
 }
 std::unique_ptr<runtime::ExecutionBackend> make_runtime_backend(
     const WeightArena& weights, const runtime::BatchLimits& limits,
-    nvfp4::ActivationPolicy activation_policy) {
-  return std::make_unique<RuntimeBackend>(weights, limits, activation_policy);
+    nvfp4::ActivationPolicy activation_policy,
+    const steering::Library* steering_library) {
+  return std::make_unique<RuntimeBackend>(weights, limits, activation_policy, steering_library);
 }
 }  // namespace gewell::gemma4_31b::sm120

@@ -121,6 +121,44 @@ CacheControls cache_controls(const json& body) {
   return controls;
 }
 
+void steering_controls(const json& body, Request& request,
+                       const std::set<std::string>& steering_vectors) {
+  if (!present(body, "steering")) return;
+  const auto& value = body["steering"];
+  if (!value.is_array()) invalid("steering", "steering must be an array of {name, scale} objects or null");
+  if (value.size() > steering::kMaxTermsPerRequest)
+    invalid("steering", "steering supports at most " +
+            std::to_string(steering::kMaxTermsPerRequest) + " vectors per request");
+  if (value.empty()) return;
+  if (steering_vectors.empty())
+    invalid("steering", "steering requires --steering-dir with loaded vectors", "unsupported_parameter");
+  std::set<std::string> seen;
+  for (std::size_t i = 0; i < value.size(); ++i) {
+    const std::string param = "steering[" + std::to_string(i) + "]";
+    const auto& item = value[i];
+    if (!item.is_object()) invalid(param, "steering entry must be an object");
+    allow_keys(item, {"name", "scale"}, param + ".");
+    if (!item.contains("name") || !item["name"].is_string())
+      invalid(param + ".name", "steering vector name is required and must be a string",
+              "missing_required_parameter");
+    const std::string name = item["name"].get<std::string>();
+    if (steering_vectors.find(name) == steering_vectors.end())
+      invalid(param + ".name", "unknown steering vector '" + name + "'");
+    if (!seen.insert(name).second)
+      invalid(param + ".name", "duplicate steering vector '" + name + "'");
+    float scale = 1.0F;
+    if (present(item, "scale")) {
+      const auto& s = item["scale"];
+      if (!s.is_number()) invalid(param + ".scale", "steering scale must be a finite number");
+      const double d = s.get<double>();
+      if (!std::isfinite(d)) invalid(param + ".scale", "steering scale must be a finite number");
+      scale = static_cast<float>(d);
+      if (!std::isfinite(scale)) invalid(param + ".scale", "steering scale is out of float range");
+    }
+    if (scale != 0.0F) request.steering.push_back({name, scale});
+  }
+}
+
 void unsupported(const std::string& key) {
   invalid(key, key + " is not supported yet", "unsupported_parameter");
 }
@@ -621,7 +659,8 @@ Error::Error(int status_value, std::string message, std::string parameter, std::
 Request parse_request(std::string_view method, std::string_view path,
                       std::string_view encoded, const text::Tokenizer& tokenizer,
                       const std::string& model, constraint::Compiler& compiler,
-                      const ImageSupport& images) {
+                      const ImageSupport& images,
+                      const std::set<std::string>& steering_vectors) {
   Request request;
   std::string_view expected_method = "GET";
   if (path == "/health") request.operation = Operation::health;
@@ -687,6 +726,7 @@ Request parse_request(std::string_view method, std::string_view path,
       if (present(options, "include_usage")) request.include_usage = boolean(options["include_usage"], "stream_options.include_usage");
       if (!request.stream) invalid("stream_options", "stream_options requires stream=true");
     }
+    steering_controls(body, request, steering_vectors);
   }
   validate_model(body, model, request.operation == Operation::generate);
   request.cache = cache_controls(body);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gewell/bf16_primitives.h"
 #include "gewell/kv_view.h"
 #include "gewell/attention_compute.h"
 
@@ -98,7 +99,8 @@ class Verifier {
   // within each input. hidden()/logits() follow input order, then token order.
   // Commit each request with commit_staged_rows(); commit() is invalid here.
   void run_batch(const std::uint32_t* flattened_device_tokens,
-                 const std::vector<BatchInput>& inputs, cudaStream_t stream);
+                 const std::vector<BatchInput>& inputs, cudaStream_t stream,
+                 const std::vector<const bf16_primitives::RowSteering*>& layer_steering = {});
   void commit(const Caches& caches, std::uint32_t base_position,
               std::uint32_t commit_rows, cudaStream_t stream);
   const BFloat16* logits() const;

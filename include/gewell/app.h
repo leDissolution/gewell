@@ -21,6 +21,7 @@ namespace gewell::app {
 struct RuntimeSettings {
   std::string assistant_path;
   std::string vision_path;
+  std::string steering_dir;
   std::uint32_t image_max_soft_tokens{gemma4::kDefaultImageMaxSoftTokens};
   attention::Compute local_attention_compute{attention::Compute::bf16};
   attention::Compute global_attention_compute{attention::Compute::bf16};

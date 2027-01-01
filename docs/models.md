@@ -1,191 +1,173 @@
 # Model bundles and conversion
 
+## Prebuilt bundles
+
+Ready-to-serve bundles are published on Hugging Face:
+
+| Model | Format | GPU | Hugging Face repo |
+|---|---|---|---|
+| Gemma 4 31B IT | Convrot G32 (~18.8 GiB disk, 16.2 GiB VRAM; includes W8 vision) | SM 8.0+ / SM 12.0 | [LeDissolution/Gemma-4-31B-it-Gewell_G32](https://huggingface.co/LeDissolution/Gemma-4-31B-it-Gewell_G32) |
+| Gemma 4 31B IT | G0 mixed FP8/NVFP4 (~24.2 GiB) | SM 12.0 | [LeDissolution/Gemma-4-31B-it-Gewell_G0](https://huggingface.co/LeDissolution/Gemma-4-31B-it-Gewell_G0) |
+| Gemma 4 31B IT | BF16 (~57.2 GiB) | SM 12.0 | [LeDissolution/Gemma-4-31B-it-Gewell_BF16](https://huggingface.co/LeDissolution/Gemma-4-31B-it-Gewell_BF16) |
+| Gemma 4 26B A4B IT | Mixed NVFP4/FP8 | SM 12.0 | [LeDissolution/Gemma-4-26B-A4B-it-Gewell_NVFP4](https://huggingface.co/LeDissolution/Gemma-4-26B-A4B-it-Gewell_NVFP4) |
+| Gemma 4 26B A4B IT | BF16 (~47.0 GiB) | SM 12.0 | [LeDissolution/Gemma-4-26B-A4B-it-Gewell_BF16](https://huggingface.co/LeDissolution/Gemma-4-26B-A4B-it-Gewell_BF16) |
+| Gemma 4 31B MTP assistant | Rotated W8 (~460 MiB) | SM 8.0+ / SM 12.0 | [LeDissolution/Gemma-4-31B-it-assistant-Gewell_W8](https://huggingface.co/LeDissolution/Gemma-4-31B-it-assistant-Gewell_W8) |
+| Gemma 4 31B vision tower | Rotated W8 (~575 MiB) | SM 8.0+ / SM 12.0 | [LeDissolution/Gemma-4-31B-it-vision-Gewell_W8](https://huggingface.co/LeDissolution/Gemma-4-31B-it-vision-Gewell_W8) |
+| EmbeddingGemma 2 | BF16 (text + vision + audio) | SM 12.0 | [LeDissolution/EmbeddingGemma-2-Gewell](https://huggingface.co/LeDissolution/EmbeddingGemma-2-Gewell) |
+
+```bash
+hf download LeDissolution/Gemma-4-31B-it-Gewell_G32 --local-dir /path/to/model-bundle
+```
+
+Once downloaded, serving runs completely offline. Every generation bundle
+contains `weights.gwt`, `manifest.json`, and `tokenizer.json`; run
+`build/gewell verify /path/to/model-bundle/weights.gwt` to check payload hashes.
+
+---
+
+## Quantize Gemma 4 31B to Convrot G32 (SM 8.0+ and SM 12.0)
+
+Convrot G32 (`gemma4-31b-g32-v1`, ~18.84 GiB on disk / ~16.22 GiB VRAM) runs on
+Ampere and newer GPUs (RTX 3090/4090, A100, H100, Blackwell). The default recipe
+quantizes all 60 `q_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, and an
+untied `lm_head` to H256-rotated group-32 INT4 (`uint8` group scales + FP32 row
+scales), keeps all 60 `k_proj` and 50 `v_proj` in H256-rotated per-row INT8, and
+keeps token embeddings (hosted in system RAM), norms, and layer scalars in BF16.
+
+Requires Python 3.10+, NumPy, and PyTorch. `tools/quantize_g32.py` streams one
+tensor at a time (~4.3 GiB VRAM, ~5.5 min on an RTX 3090) from any BF16/FP16/FP32
+Gemma 4 31B safetensors checkpoint or fine-tune.
+
+Download the base Block-256 GPTQ calibration harvest (2.40 GiB) and quantize:
+
+```bash
+hf download --repo-type dataset LeDissolution/Gemma-4-31B-it-Gewell_G32_Calibration \
+  --local-dir /path/to/gemma4-31b-harvest
+
+python3 tools/quantize_g32.py \
+  --snapshot "$SOURCE_DIR" \
+  --harvest-dir /path/to/gemma4-31b-harvest \
+  --output /path/to/gemma4-31b-g32
+
+build/gewell verify /path/to/gemma4-31b-g32/weights.gwt
+```
+
+- **Fine-tunes:** Reusing the base calibration harvest works on fine-tunes that
+  keep the standard 60-layer architecture. For heavier fine-tunes or continued
+  pretraining, consider bumping `--damp` from `0.01` to `0.02–0.05`.
+- **Data-less mode:** Omit `--harvest-dir` to run data-less MSE-fitted
+  quantization (lower quality on long-context and multilingual tasks).
+- **Optional overrides:** Pass `--w8-down-layers 1,2,...` to keep selected
+  `down_proj` layers in INT8.
+
+---
+
+## Convert BF16 / FP8 / NVFP4 bundles (SM 12.0)
+
+`tools/convert.py` requires Python 3.10+ and NumPy. It converts a Gemma 4 31B or
+26B A4B safetensors directory/file (`--snapshot`) or existing `.gwt`
+(`--artifact`) with BF16, FP16, FP32, E4M3 FP8, or packed NVFP4 weights,
+streaming one tensor at a time:
+
+```bash
+python3 tools/convert.py --snapshot "$SOURCE_DIR" --output "$MODEL_DIR"
+build/gewell verify "$MODEL_DIR/weights.gwt"
+```
+
+Pass `--serving-snapshot DIR` if `tokenizer.json` lives in a separate directory.
+
+### Precision masks (31B)
+
+Apply a mixed-precision recipe with `--mask FILE`. Each line is
+`LAYER PROJECTION STORAGE` (`LAYER`: `*` or `0..59`; `PROJECTION`: `q_proj`,
+`k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`; `STORAGE`:
+`bf16`, `fp8_w8a8`, `nvfp4_w4a4`), with later lines overriding earlier ones:
+
+```bash
+python3 tools/convert.py --snapshot "$SOURCE_DIR" \
+  --mask tools/masks/g0.mask --output /path/to/gemma4-31b-g0
+```
+
+`tools/masks/g0.mask` is the G0 reference layout (**266 FP8 W8A8 + 144 NVFP4
+W4A4**): Q/K/V in FP8 throughout; O and MLP in FP8 on layers `0–5` plus every
+global layer and its preceding local layer, and NVFP4 elsewhere.
+
+For quantized FP8/NVFP4 projections, activation scales resolve in order:
+`--input-scales FILE` (JSON mapping tensor name → FP32 dequant scale) → source
+`input_scale` → bundled reference calibration (`tools/default_calibration.json`
+for 31B, `tools/gemma4_26b_default_calibration.json` for 26B).
+
+### Gemma 4 26B A4B
+
+Pass `--architecture gemma4_26b_a4b` (supports both Google's stacked BF16
+experts and per-expert checkpoints, including NVIDIA's packed NVFP4):
+
+```bash
+python3 tools/convert.py --architecture gemma4_26b_a4b \
+  --snapshot "$SOURCE_DIR" --output /path/to/26b-bundle
+```
+
+Mask rules use layers `0..29` (or `*`), plain `gate_proj`/`up_proj`/`down_proj`
+for the shared MLP, and `experts.*.gate_proj` or `experts.7.down_proj` for
+routed experts; router, norms, embeddings, and tied head stay BF16.
+
+### Arbitrary-depth dense 31B layouts
+
+`gemma4_31b` supports any layer count and local/global pattern matching the 31B
+block geometry (5376 hidden, 21504 MLP)—including upscales such as 72-layer
+checkpoints or reordered stacks. MTP works on any dense layout with at least one
+local and one global layer.
+
+---
+
+## Optional assistant and vision components
+
+Both BF16 and rotated W8 safetensors are auto-detected at load time on 31B (26B
+A4B uses BF16 components). Prebuilt W8 packages are listed in the table above
+(`LeDissolution/Gemma-4-31B-it-Gewell_G32` already bundles `vision.safetensors`).
+
+To build them yourself from BF16 checkpoints:
+
+```bash
+# Rotated W8 MTP assistant (~460 MiB vs 896 MiB BF16)
+python3 tools/pack_mtp_assistant_w8.py \
+  --source /path/to/bf16-assistant --output /path/to/assistant-h256-w8
+
+# Vision tower (BF16 ~1,098 MiB, optional rotated W8 ~575 MiB)
+python3 tools/extract_vision.py --snapshot "$SOURCE_DIR" \
+  --output /path/to/vision-bf16.safetensors
+python3 tools/pack_vision_w8.py \
+  --source /path/to/vision-bf16.safetensors --output /path/to/vision-h128-w8
+```
+
+Pass `--assistant /path/to/model.safetensors --mtp-depth 3` and/or
+`--vision /path/to/vision.safetensors` when launching `serve-http`.
+
+---
+
 ## EmbeddingGemma 2
 
-A pre-extracted BF16 bundle with all three towers (text, vision, audio) is
-available at [LeDissolution/EmbeddingGemma-2-Gewell](https://huggingface.co/LeDissolution/EmbeddingGemma-2-Gewell):
+Download the pre-extracted BF16 bundle (text, vision, and audio towers):
 
 ```bash
 hf download LeDissolution/EmbeddingGemma-2-Gewell --local-dir EMBEDDING_DIR
 build/gewell serve-embeddings EMBEDDING_DIR --vision --audio
 ```
 
-Omit `--vision` or `--audio` to leave those towers unloaded. To extract from a
-Hugging Face snapshot (including fine-tunes):
+To extract from a Hugging Face snapshot (including fine-tunes), omitting
+`--vision` or `--audio` for towers you don't need:
 
 ```bash
 python3 tools/extract_embeddinggemma2.py --snapshot SOURCE_DIR \
   --vision --audio --output EMBEDDING_DIR
 ```
 
-Omit `--vision` or `--audio` during extraction if you don't need them. Text
-supports up to 8192 tokens (including BOS/EOS) and `128`/`256`/`512`/`768`
-dimensions; supply task prefixes explicitly. Token embeddings stay in host RAM.
-Explicit GPU allocations at 8192-token capacity (excluding CUDA/cuBLAS/cuDNN
-overhead):
+Text supports up to 8192 tokens and `128`/`256`/`512`/`768` dimensions (supply
+task prefixes explicitly; token embeddings stay in host RAM). Explicit GPU
+allocations at 8192-token capacity (excluding CUDA/cuBLAS/cuDNN overhead):
 
 | Loaded towers | Weights | Scratch |
 |---|---:|---:|
 | Text only | 262 MiB | 160 MiB |
 | Text + vision | 582 MiB | 170 MiB |
 | Text + vision + audio | 1,167 MiB | 981 MiB |
-
----
-
-## Gemma 4 generation bundles
-
-A serving bundle is a directory with three files:
-
-```text
-model-directory/
-  manifest.json
-  weights.gwt
-  tokenizer.json
-```
-
-All precisions use `weights.gwt`; the binary header and per-tensor metadata
-identify the format. Startup validates structure and hashes, and
-`gewell verify WEIGHT_FILE` scans the full payload and padding. Fine-tunes and
-repacked checkpoints work as long as tensor names, shapes, and dtypes match.
-
-`tokenizer.json` supplies vocabulary and BPE merges. Chat rendering, model
-geometry, and generation defaults live in the runtime.
-
-### Download a prepared bundle
-
-```bash
-hf download organization/model-bundle --local-dir /path/to/model-bundle
-```
-
-Once downloaded, serving runs completely offline.
-
-### Convert safetensors (BF16 / FP8 / NVFP4)
-
-`tools/convert.py` requires Python 3.10+ and NumPy. It reads a Gemma 4 31B or
-26B A4B safetensors directory or single file (`--snapshot`), or an existing
-`.gwt` file (`--artifact`). Supported source dtypes are BF16, FP16, FP32, E4M3
-FP8, and packed NVFP4.
-
-```bash
-python3 tools/convert.py --snapshot "$SOURCE_DIR" --plan
-python3 tools/convert.py --snapshot "$SOURCE_DIR" --output "$MODEL_DIR"
-build/gewell verify "$MODEL_DIR/weights.gwt"
-```
-
-Pass `--serving-snapshot DIR` if `tokenizer.json` is stored separately.
-Conversion streams one tensor at a time and refuses to overwrite existing output.
-BF16 text weights are ~57.2 GiB for 31B and ~47.0 GiB for 26B A4B.
-
-#### Arbitrary-depth dense 31B layouts
-
-`gemma4_31b` supports any layer count and local/global pattern matching the
-31B block geometry (5376 hidden, 21504 MLP)—including upscales like
-Spectre-37B's 72 layers, reordered blocks, or homogeneous local/global stacks.
-MTP works on any variable dense layout with at least one local and one global
-layer (binding to the final local/global KV caches); `--mtp-head` is specific
-to standard 60-layer models.
-
-#### Gemma 4 26B A4B
-
-Pass `--architecture gemma4_26b_a4b`. Supports both Google's stacked BF16
-experts and per-expert checkpoints (including NVIDIA's packed NVFP4):
-
-```bash
-python3 tools/convert.py --architecture gemma4_26b_a4b \
-  --snapshot /path/to/gemma4-26b-a4b --output /path/to/26b-bundle
-```
-
-Mask rules use layers `0..29` (or `*`), plain `gate_proj`/`up_proj`/`down_proj`
-for the shared MLP, and `experts.*.gate_proj` or `experts.7.down_proj` for
-routed experts. Each projection can be `bf16`, `fp8_w8a8`, or `nvfp4_w4a4`;
-router, norms, embeddings, and tied head stay BF16. Both
-`--nvfp4-activation-policy always` and `prefill` apply to 26B.
-
-#### Precision masks (31B)
-
-A mask file has `LAYER PROJECTION STORAGE` lines (`LAYER`: `*` or `0..59`;
-`PROJECTION`: `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`,
-`down_proj`; `STORAGE`: `bf16`, `fp8_w8a8`, `nvfp4_w4a4`). Later rules win, and
-omitted projections keep their source format:
-
-```text
-* gate_proj nvfp4_w4a4
-* up_proj fp8_w8a8
-* down_proj bf16
-```
-
-```bash
-python3 tools/convert.py --snapshot "$SOURCE_DIR" \
-  --mask /path/to/recipe.mask --output /path/to/converted-model
-```
-
-`tools/masks/g0.mask` provides the G0 reference layout (**266 FP8 W8A8 + 144
-NVFP4 W4A4**): Q/K/V in FP8 throughout; O and MLP in FP8 on layers `0-5` plus
-every global layer and its preceding local layer (`10-11`, `16-17`, ...,
-`58-59`), and NVFP4 elsewhere.
-
-#### Activation calibration
-
-For quantized FP8/NVFP4 projections, `convert.py` resolves activation
-dequantization scales in order:
-
-1. `--input-scales FILE` (JSON mapping tensor name → FP32 dequant multiplier,
-   e.g. `{"layers.0.mlp.gate_proj.weight": 0.125}`).
-2. Source `input_scale` when keeping the same quantization format.
-3. Bundled reference calibration (`tools/default_calibration.json` for 31B,
-   `tools/gemma4_26b_default_calibration.json` for 26B; derived as
-   `input_amax / 448` for FP8 and `input_amax / 2688` for NVFP4). On 26B, 42
-   unobserved expert projections have no default scale and need a source scale,
-   override, or BF16 mask entry.
-
-### Convrot G32 bundles (SM 8.0+ and SM 12.0)
-
-Gemma 4 31B convrot G32 bundles (`gemma4-31b-g32-v1`, using the standard
-`weights.gwt`, `manifest.json` `schema_version: 7`, and `tokenizer.json` layout)
-run on **SM 8.0+** (Ampere, Ada, Hopper, etc., e.g. RTX 3090/4090, A100, H100)
-and **SM 12.0** (Blackwell). They
-apply H256 Hadamard rotation with group-32 symmetric INT4 (`uint8` group scales
-+ FP32 row scales) for most projections and an untied quantized `lm_head`, keep
-`k_proj`, `v_proj`, and sensitive `down_proj` layers in H256-rotated per-row
-INT8, and keep embeddings/norms in BF16.
-
-Quantize directly from a 31B BF16 safetensors snapshot (requires PyTorch and
-NumPy; runs data-less MSE-fitted by default, or Block-256 GPTQ with
-`--harvest-dir`):
-
-```bash
-python3 tools/quantize_g32.py --snapshot "$SOURCE_DIR" \
-  --output /path/to/gemma4-31b-g32
-build/gewell verify /path/to/gemma4-31b-g32/weights.gwt
-```
-
-If you already have separate G32 u8 projection and head directories,
-`tools/pack_g32_artifact.py` packs them into a single `gemma4-31b-g32-v1` bundle.
-
-### Optional assistant and vision components
-
-Both BF16 and rotated W8 safetensors are auto-detected at load time on 31B
-(26B A4B uses BF16 components):
-
-- **MTP assistant:** pass `--assistant /path/to/model.safetensors --mtp-depth 3`.
-  To pack a data-less H256-rotated W8 assistant (~460 MiB vs 896 MiB BF16):
-
-  ```bash
-  python3 tools/pack_mtp_assistant_w8.py \
-    --source /path/to/bf16-assistant \
-    --output /path/to/assistant-h256-w8
-  ```
-
-- **Vision tower:** extract BF16 vision weights with `tools/extract_vision.py`,
-  and optionally quantize to data-less H128/H256 W8 (~575 MiB vs 1,098 MiB BF16):
-
-  ```bash
-  python3 tools/extract_vision.py --snapshot "$SOURCE_DIR" \
-    --output /path/to/vision-bf16.safetensors
-  python3 tools/pack_vision_w8.py \
-    --source /path/to/vision-bf16.safetensors \
-    --output /path/to/vision-h128-w8
-  ```
-
-Pass `--vision /path/to/vision.safetensors` to enable image input. Omitting
-`--vision` rejects image requests; omitting `--assistant` forces `--mtp-depth 0`.

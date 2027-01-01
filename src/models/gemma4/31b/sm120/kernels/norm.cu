@@ -262,17 +262,23 @@ void post_attention_residual_pre_feedforward_norm_m1_kernel(
   }
 }
 
+template <bool Steered>
 __global__ __launch_bounds__(kHiddenNormThreads, 1)
 void post_feedforward_residual_scalar_next_norm_m1_kernel(
     BFloat16* branch_state, const BFloat16* post_feedforward_weight,
     const BFloat16* residual, const BFloat16* scalar,
-    const BFloat16* next_norm_weight, BFloat16* next_normalized) {
+    const BFloat16* next_norm_weight, BFloat16* next_normalized,
+    const RowSteering* row_steering) {
   __shared__ float warp_sums[kHiddenNormWarps];
   const std::size_t row_offset =
       static_cast<std::size_t>(blockIdx.x) * gemma4_31b::kHiddenSize;
   branch_state += row_offset;
   residual += row_offset;
   next_normalized += row_offset;
+  RowSteering steering{};
+  if constexpr (Steered) {
+    steering = row_steering[blockIdx.x];
+  }
   const float post_inverse_rms = hidden_inverse_rms(branch_state, warp_sums);
   const float layer_scale = __bfloat162float(scalar[0]);
   for (std::uint32_t index = threadIdx.x;
@@ -283,8 +289,18 @@ void post_feedforward_residual_scalar_next_norm_m1_kernel(
     const BFloat16 summed = __float2bfloat16_rn(
         __bfloat162float(residual[index]) +
         __bfloat162float(post_normalized));
-    branch_state[index] = __float2bfloat16_rn(
+    BFloat16 value = __float2bfloat16_rn(
         __bfloat162float(summed) * layer_scale);
+    if constexpr (Steered) {
+      if (steering.count) {
+        float acc = __bfloat162float(value);
+        for (std::uint32_t t = 0; t < steering.count; ++t) {
+          acc += steering.scales[t] * __bfloat162float(steering.vectors[t][index]);
+        }
+        value = __float2bfloat16_rn(acc);
+      }
+    }
+    branch_state[index] = value;
   }
   __syncthreads();
 
@@ -592,7 +608,8 @@ void post_feedforward_residual_scalar_next_norm_rows(
     BFloat16* branch_state, const BFloat16* post_feedforward_weight,
     const BFloat16* residual, const BFloat16* scalar,
     const BFloat16* next_norm_weight, BFloat16* next_normalized,
-    std::uint32_t rows, cudaStream_t stream) {
+    std::uint32_t rows, cudaStream_t stream,
+    const RowSteering* row_steering) {
   check_pointer(branch_state,
                 "post_feedforward_residual_scalar_next_norm_rows branch");
   check_pointer(post_feedforward_weight,
@@ -612,10 +629,17 @@ void post_feedforward_residual_scalar_next_norm_rows(
     fail("post_feedforward_residual_scalar_next_norm_rows",
          "branch, residual, and normalized buffers must be distinct");
   }
-  post_feedforward_residual_scalar_next_norm_m1_kernel<<<
-      rows, kHiddenNormThreads, 0, stream>>>(
-      branch_state, post_feedforward_weight, residual, scalar,
-      next_norm_weight, next_normalized);
+  if (row_steering) {
+    post_feedforward_residual_scalar_next_norm_m1_kernel<true><<<
+        rows, kHiddenNormThreads, 0, stream>>>(
+        branch_state, post_feedforward_weight, residual, scalar,
+        next_norm_weight, next_normalized, row_steering);
+  } else {
+    post_feedforward_residual_scalar_next_norm_m1_kernel<false><<<
+        rows, kHiddenNormThreads, 0, stream>>>(
+        branch_state, post_feedforward_weight, residual, scalar,
+        next_norm_weight, next_normalized, nullptr);
+  }
   check_cuda(cudaGetLastError(),
              "post_feedforward_residual_scalar_next_norm_rows kernel launch");
 }

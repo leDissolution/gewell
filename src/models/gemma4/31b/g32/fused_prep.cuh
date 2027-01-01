@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gewell/bf16_primitives.h"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cmath>
@@ -226,12 +227,13 @@ __global__ void fused_rms_prep_5376_kernel(
   }
 }
 
-template<bool Feedforward, bool EmitQuantized>
+template<bool Feedforward, bool EmitQuantized, bool Steered = false>
 __global__ void fused_residual_norm_prep_5376_kernel(
     BF16* __restrict__ branch_state, const BF16* __restrict__ post_weight,
     const BF16* __restrict__ residual, const BF16* __restrict__ scalar,
     const BF16* __restrict__ next_weight, BF16* __restrict__ norm_out,
-    signed char* __restrict__ codes, float* __restrict__ scales) {
+    signed char* __restrict__ codes, float* __restrict__ scales,
+    const bf16_primitives::RowSteering* row_steering = nullptr) {
   constexpr int K = 5376;
   constexpr int CHUNKS = K / 256;
   __shared__ float smem[256];
@@ -239,6 +241,10 @@ __global__ void fused_residual_norm_prep_5376_kernel(
   const std::size_t row_off = std::size_t(blockIdx.x) * K;
   BF16* b_row = branch_state + row_off;
   const BF16* r_row = residual + row_off;
+  bf16_primitives::RowSteering steering{};
+  if constexpr (Steered) {
+    steering = row_steering[blockIdx.x];
+  }
 
   float vals[CHUNKS];
   float sum1 = 0.f;
@@ -259,6 +265,15 @@ __global__ void fused_residual_norm_prep_5376_kernel(
     BF16 state = __float2bfloat16_rn(__bfloat162float(r_row[idx]) + __bfloat162float(post));
     if constexpr (Feedforward)
       state = __float2bfloat16_rn(__bfloat162float(state) * layer_scale);
+    if constexpr (Steered) {
+      if (steering.count) {
+        float acc = __bfloat162float(state);
+        for (std::uint32_t k = 0; k < steering.count; ++k) {
+          acc += steering.scales[k] * __bfloat162float(steering.vectors[k][idx]);
+        }
+        state = __float2bfloat16_rn(acc);
+      }
+    }
     b_row[idx] = state;
     const float sf = __bfloat162float(state);
     vals[j] = sf;
@@ -345,18 +360,34 @@ inline void post_attn_residual_pre_ffn_prep_5376(BF16* branch, const BF16* post_
 inline void post_ffn_residual_scalar_next_prep_5376(BF16* branch, const BF16* post_weight,
     const BF16* residual, const BF16* scalar, const BF16* next_weight, BF16* norm_out,
     BF16* rotated, unsigned* max_buf, unsigned& max_slot, unsigned max_stride,
-    signed char* codes, float* scales, unsigned rows, cudaStream_t stream) {
+    signed char* codes, float* scales, unsigned rows, cudaStream_t stream,
+    const bf16_primitives::RowSteering* row_steering = nullptr) {
   if (!codes) {
-    fused_residual_norm_prep_5376_kernel<true, false><<<rows, 256, 0, stream>>>(
-        branch, post_weight, residual, scalar, next_weight, norm_out, nullptr, nullptr);
+    if (row_steering) {
+      fused_residual_norm_prep_5376_kernel<true, false, true><<<rows, 256, 0, stream>>>(
+          branch, post_weight, residual, scalar, next_weight, norm_out, nullptr, nullptr, row_steering);
+    } else {
+      fused_residual_norm_prep_5376_kernel<true, false, false><<<rows, 256, 0, stream>>>(
+          branch, post_weight, residual, scalar, next_weight, norm_out, nullptr, nullptr);
+    }
   } else if (rows <= 2) {
-    fused_residual_norm_prep_5376_kernel<true, false><<<rows, 256, 0, stream>>>(
-        branch, post_weight, residual, scalar, next_weight, norm_out, nullptr, nullptr);
+    if (row_steering) {
+      fused_residual_norm_prep_5376_kernel<true, false, true><<<rows, 256, 0, stream>>>(
+          branch, post_weight, residual, scalar, next_weight, norm_out, nullptr, nullptr, row_steering);
+    } else {
+      fused_residual_norm_prep_5376_kernel<true, false, false><<<rows, 256, 0, stream>>>(
+          branch, post_weight, residual, scalar, next_weight, norm_out, nullptr, nullptr);
+    }
     parallel_rotate_quantize(norm_out, nullptr, false, rotated, max_buf, max_slot, max_stride,
                              codes, scales, rows, 5376, stream);
   } else {
-    fused_residual_norm_prep_5376_kernel<true, true><<<rows, 256, 0, stream>>>(
-        branch, post_weight, residual, scalar, next_weight, nullptr, codes, scales);
+    if (row_steering) {
+      fused_residual_norm_prep_5376_kernel<true, true, true><<<rows, 256, 0, stream>>>(
+          branch, post_weight, residual, scalar, next_weight, nullptr, codes, scales, row_steering);
+    } else {
+      fused_residual_norm_prep_5376_kernel<true, true, false><<<rows, 256, 0, stream>>>(
+          branch, post_weight, residual, scalar, next_weight, nullptr, codes, scales);
+    }
   }
 }
 

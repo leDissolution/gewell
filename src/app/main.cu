@@ -170,6 +170,9 @@ bool parse_runtime_option(std::string_view option, std::string_view value,
   } else if (option == "--mtp-head") {
     if (value.empty() || value.substr(0, 2) == "--") throw std::runtime_error("--mtp-head requires a checkpoint directory");
     settings.mtp_head.path = value;
+  } else if (option == "--steering-dir") {
+    if (value.empty() || value.substr(0, 2) == "--") throw std::runtime_error("--steering-dir requires a directory path");
+    settings.steering_dir = value;
   } else if (option == "--mtp-head-threshold") {
     settings.mtp_head.threshold = parse_sampling_float(std::string(value).c_str(), "--mtp-head-threshold");
     if (settings.mtp_head.threshold > 1) throw std::runtime_error("--mtp-head-threshold must be in [0,1]");
@@ -534,6 +537,7 @@ Options
                                      accepted before or after the command
   --assistant PATH                   Assistant model.safetensors (BF16 or H256 W8); loaded only for positive MTP depth
   --vision PATH                      Extracted vision + projector safetensors (BF16 or H128 W8); omission disables image input
+  --steering-dir DIR                 Directory of .safetensors steering vectors (serve, Gemma 4 31B SM120 & G32, decode-only)
   --mtp-depth N                      Maximum proposal depth, 0..4095 (default 0 disables MTP);
                                      warns and falls back to 0 without --assistant
   --mtp-min-depth N                  Minimum adaptive proposal depth (default 0, <= --mtp-depth)

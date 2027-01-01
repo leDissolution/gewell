@@ -1950,7 +1950,18 @@ int run_http_server(const std::string& model_directory, std::uint32_t max_batch,
       return image;
     };
   }
-  http::Server transport(tokenizer, http_settings, settings.mtp_depth + 1, std::move(images));
+  std::optional<steering::Library> steering_library;
+  http::Settings server_http_settings = http_settings;
+  if (!settings.steering_dir.empty()) {
+    if (is_26b)
+      fail("serve", "--steering-dir is currently supported only on Gemma 4 31B backends (SM120 and G32/SM86)");
+    steering_library.emplace(steering::Library::load_directory(
+        settings.steering_dir, model::kHiddenSize,
+        static_cast<std::uint32_t>(assets31->weights.layout().layer_count())));
+    server_http_settings.steering_vectors = steering_library->names();
+    console::field("steering_dir", settings.steering_dir);
+  }
+  http::Server transport(tokenizer, server_http_settings, settings.mtp_depth + 1, std::move(images));
   const int device_sm = validate_cuda_device();
   const auto load_begin = std::chrono::steady_clock::now();
   std::unique_ptr<WeightArena> weights;
@@ -1962,14 +1973,17 @@ int run_http_server(const std::string& model_directory, std::uint32_t max_batch,
     if (!qdq_mask_path.empty()) fail("serve", "G32 backend does not support --qdq-mask");
     backend = gemma4_31b::g32::make_runtime_backend(
         std::move(assets31->weights), limits,
-        settings.mtp_depth ? settings.assistant_path : "", settings.vision_path);
+        settings.mtp_depth ? settings.assistant_path : "", settings.vision_path,
+        steering_library ? &*steering_library : nullptr);
     console::field("weight_load_seconds", seconds_since(load_begin));
   } else {
     require_sm120(device_sm, "Gemma 4 31B SM120 backend");
     const auto mask = qdq_mask_path.empty() ? qdq::Mask(assets31->weights.layout()) : qdq::Mask::Load(qdq_mask_path, assets31->weights.layout());
     weights = std::make_unique<WeightArena>(assets31->weights, mask,
         settings.mtp_depth ? settings.assistant_path : "", settings.vision_path);
-    backend = sm120::make_runtime_backend(*weights, limits, settings.nvfp4_activation_policy);
+    backend = sm120::make_runtime_backend(
+        *weights, limits, settings.nvfp4_activation_policy,
+        steering_library ? &*steering_library : nullptr);
     console::field("weight_load_seconds", seconds_since(load_begin));
   }
   BatchScheduler* current = nullptr;
@@ -2053,6 +2067,7 @@ int run_http_server(const std::string& model_directory, std::uint32_t max_batch,
       request.controls.finished = input.cache.finished;
       request.max_new_tokens = request.operation == Operation::prefill ? 1 : input.max_tokens;
       request.sampling = {input.temperature, input.top_p, input.top_k};
+      request.steering = input.steering;
       request.honor_eos = true;
       request.logprobs = input.logprobs;
       request.top_logprobs = input.top_logprobs;

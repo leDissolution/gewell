@@ -3,6 +3,7 @@
 #include "gewell/kv_cache.h"
 #include "gewell/json_constraint.h"
 #include "gewell/logprobs.h"
+#include "gewell/steering.h"
 #include "gewell/tokenizer.h"
 #include "gewell/runtime/image.h"
 #include "gewell/models/embeddinggemma2/input.h"
@@ -15,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -89,6 +91,7 @@ struct Request {
   std::shared_ptr<const constraint::Compiled> constraint;
   std::vector<std::string> tool_names;
   CacheControls cache;
+  std::vector<steering::Term> steering;
   std::shared_ptr<const EmbeddingInput> embeddings;
 };
 
@@ -112,7 +115,8 @@ struct Result {
 Request parse_request(std::string_view method, std::string_view path,
                       std::string_view body, const text::Tokenizer& tokenizer,
                       const std::string& model, constraint::Compiler& compiler,
-                      const ImageSupport& images = {});
+                      const ImageSupport& images = {},
+                      const std::set<std::string>& steering_vectors = {});
 nlohmann::json error_json(const Error& error);
 nlohmann::json model_json(const std::string& model, std::int64_t created);
 nlohmann::json immediate_json(const Request& request, const std::string& model,

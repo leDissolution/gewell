@@ -2,6 +2,7 @@
 
 #include "gewell/compact_global_cache.h"
 #include "gewell/models/gemma4/31b/model.h"
+#include "gewell/steering.h"
 
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -147,11 +148,18 @@ void post_attention_residual_pre_feedforward_norm_rows(
     const BFloat16* residual, const BFloat16* pre_feedforward_weight,
     BFloat16* normalized, std::uint32_t rows,
     cudaStream_t stream = nullptr);
+struct RowSteering {
+  const BFloat16* vectors[steering::kMaxTermsPerRequest]{};
+  float scales[steering::kMaxTermsPerRequest]{};
+  std::uint32_t count{};
+};
+
 void post_feedforward_residual_scalar_next_norm_rows(
     BFloat16* branch_state, const BFloat16* post_feedforward_weight,
     const BFloat16* residual, const BFloat16* scalar,
     const BFloat16* next_norm_weight, BFloat16* next_normalized,
-    std::uint32_t rows, cudaStream_t stream = nullptr);
+    std::uint32_t rows, cudaStream_t stream = nullptr,
+    const RowSteering* row_steering = nullptr);
 
 // BF16 residual addition and the checkpoint's learned per-layer scalar are
 // separate operations because each boundary rounds to BF16 in Transformers.

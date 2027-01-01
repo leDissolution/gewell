@@ -155,3 +155,34 @@ def test_manifest_v7_precision_summary_and_schema():
     assert doc["schema_version"] == 7
     assert doc["weights"]["file"] == "weights.gwt"
 
+
+def test_g32_defaults_and_source_name_resolution(tmp_path):
+    pytest.importorskip("torch")
+    import json
+    import struct
+    from tools import bf16_artifact as bf16
+    from tools import quantize_g32
+    from tools import safetensors_source as st_src
+
+    assert quantize_g32.DEFAULT_W8_DOWN_LAYERS == ()
+
+    # Verify _read_source_bf16_bytes resolves spec.source_name (model.language_model.*)
+    # as well as text-only model.* checkpoints.
+    spec = bf16.TensorSpec(
+        physical_id=831,
+        layer=-1,
+        role=bf16.Role.FINAL_NORM,
+        name="norm.weight",
+        source_name="model.language_model.norm.weight",
+        shape=(4,),
+    )
+    payload = np.array([0x3F80, 0x4000, 0x4040, 0x4080], dtype="<u2").tobytes()
+    for key in ("model.language_model.norm.weight", "model.norm.weight"):
+        shard = tmp_path / f"{key.replace('.', '_')}.safetensors"
+        header = json.dumps({
+            key: {"dtype": "BF16", "shape": [4], "data_offsets": [0, len(payload)]},
+        }).encode()
+        shard.write_bytes(struct.pack("<Q", len(header)) + header + payload)
+        src = st_src.SourceFiles(shard)
+        assert quantize_g32._read_source_bf16_bytes(src, spec) == payload
+

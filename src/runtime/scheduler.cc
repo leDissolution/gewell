@@ -193,8 +193,11 @@ void BatchScheduler::prepare_request(BatchRequest& request) {
       const auto capacity = cache.active_checkpoint_capacity(request.controls.named()) / limits.max_requests;
       if (capacity < 2) throw BatchCapacityError("batch cache: index budget cannot hold request checkpoint bookkeeping");
       const auto match = cache.find_longest(*request.prompt, request.image_spans);
+      const auto trigger_horizon = request.steering.empty()
+          ? generation_cache_capacity(request.prompt->size(), request.max_new_tokens, backend.limits().context_tokens)
+          : static_cast<std::uint32_t>(request.prompt->size());
       request.triggers = make_checkpoint_triggers(request.prompt->size(),
-          generation_cache_capacity(request.prompt->size(), request.max_new_tokens, backend.limits().context_tokens), 0,
+          trigger_horizon, 0,
           match.longest_matching_tokens, limits.checkpoint_interval, request.checkpoint_offsets,
           capacity - 2);
       const auto inside_image = [&](std::uint32_t position) {
@@ -318,7 +321,7 @@ void BatchScheduler::finalize_cache(BatchRequest& request) {
     if (request.cache_finalized) return;
     if (retains(request)) {
       request.completion_checkpoint = request.input_checkpoint;
-      if (request.execution && request.outputs.size() > 1) {
+      if (request.execution && request.outputs.size() > 1 && request.steering.empty()) {
         const auto tokens = processed_history(request);
         if (!cache.try_resize_batch(request.execution, tokens.size()))
           fail("batch cache", "cannot shrink terminal execution reservation");
@@ -566,7 +569,8 @@ bool BatchScheduler::step() {
             !ready(request) || terminal(request)) continue;
         inputs.push_back({request.execution,
             static_cast<std::uint32_t>(request.prompt->size() + request.outputs.size() - 1),
-            request.outputs.back()});
+            request.outputs.back(),
+            request.steering.empty() ? nullptr : &request.steering});
         indices.push_back(index);
       }
     };
@@ -610,7 +614,7 @@ bool BatchScheduler::step() {
         auto& request = requests[index];
         const auto cursor = cache.processed_tokens(request.execution);
         const auto source = trigger_at(request, cursor);
-        if (source && request.phase != BatchPhase::cancelled) {
+        if (source && request.phase != BatchPhase::cancelled && request.steering.empty()) {
           const auto tokens = processed_history(request);
           const auto checkpoint = cache.try_capture(request.execution, tokens, request.terminal_hidden,
               backend.context(), *source, !request.controls.named(), request.controls.priority, true, false,
@@ -709,6 +713,7 @@ bool BatchScheduler::step() {
         for (auto& u : proposal.uniforms)
           u = std::min(std::uniform_real_distribution<float>(0, 1)(request.rng),
                        std::nextafter(1.0F, 0.0F));
+        proposal.steering = request.steering.empty() ? nullptr : &request.steering;
         proposals.push_back(std::move(proposal));
       }
       auto result = backend.run_batch_mtp(proposals, prefill, continue_prefill);

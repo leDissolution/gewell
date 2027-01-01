@@ -5,6 +5,7 @@
 #include "gewell/runtime/cache_storage.h"
 #include "gewell/logprobs.h"
 #include "gewell/mtp_capture.h"
+#include "gewell/steering.h"
 #include <algorithm>
 #include <cstdint>
 #include <functional>
@@ -42,6 +43,7 @@ struct BatchMemoryPlan {
 struct BatchDecodeInput {
   kv_cache::ExecutionId execution{};
   std::uint32_t position{}, token{};
+  const std::vector<steering::Term>* steering{};
 };
 struct BatchPrefillInput {
   kv_cache::ExecutionId execution{};
@@ -70,6 +72,7 @@ struct BatchMtpInput {
   MtpTargetProbes* capture_next{};
   std::vector<float> uniforms;
   std::function<void(const std::uint32_t*, std::uint32_t, std::uint32_t*)> constraint_mask;
+  const std::vector<steering::Term>* steering{};
 };
 struct VerificationResult {
   std::uint32_t accepted_drafts{}, output_count{}, rejected_index{};

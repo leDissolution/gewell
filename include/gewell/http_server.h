@@ -17,6 +17,8 @@ struct Settings {
   bool verbose = false;
   // Dedicated embeddings mode; generation and cache routes are unavailable.
   std::optional<EmbeddingLimits> embeddings;
+  // Names of steering vectors loaded from --steering-dir (empty if disabled).
+  std::set<std::string> steering_vectors;
 };
 
 struct Admission { ClientId client; Request request; };

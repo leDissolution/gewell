@@ -232,7 +232,8 @@ void Verifier::run(const std::uint32_t* tokens, std::uint32_t base,
 
 void Verifier::run_batch(const std::uint32_t* tokens,
                          const std::vector<BatchInput>& inputs,
-                         cudaStream_t stream) {
+                         cudaStream_t stream,
+                         const std::vector<const bf16_primitives::RowSteering*>& layer_steering) {
   auto& s = *impl_;
   const auto& l = s.layout;
   // A failed or batched verification must not leave a previous serial commit
@@ -412,8 +413,15 @@ void Verifier::run_batch(const std::uint32_t* tokens,
     }
     const std::size_t next_norm = i + 1 == s.model_layout.layer_count()
         ? s.model_layout.final_norm_id() : s.model_layout.weights()[i + 1].input_norm;
-    detail::residual_norm<true><<<rows, detail::kNormThreads, 0, stream>>>(
-        h0, s.weights[ids.post_feedforward_norm], h2, s.weights[ids.layer_scalar], s.weights[next_norm], h1);
+    const auto* row_steering = i < layer_steering.size() ? layer_steering[i] : nullptr;
+    if (row_steering) {
+      detail::residual_norm<true, true><<<rows, detail::kNormThreads, 0, stream>>>(
+          h0, s.weights[ids.post_feedforward_norm], h2, s.weights[ids.layer_scalar], s.weights[next_norm], h1,
+          row_steering);
+    } else {
+      detail::residual_norm<true, false><<<rows, detail::kNormThreads, 0, stream>>>(
+          h0, s.weights[ids.post_feedforward_norm], h2, s.weights[ids.layer_scalar], s.weights[next_norm], h1);
+    }
     check(cudaGetLastError(), "MTP post-feedforward residual norm");
     if (capture_layers) {
       std::size_t offset = 0;

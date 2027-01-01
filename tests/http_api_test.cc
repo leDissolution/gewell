@@ -1159,6 +1159,54 @@ void explicit_contract_limits() {
           "tool decoding ignored the supplied boundary tokens");
 }
 
+void steering_cases(const text::Tokenizer& tokenizer, constraint::Compiler& compiler) {
+  const std::set<std::string> vectors = {"concise", "formal"};
+  auto parse_steered = [&](const json& body, const std::set<std::string>& avail = {}) {
+    return http::parse_request("POST", "/v1/completions", body.dump(), tokenizer, kModel, compiler, {}, avail);
+  };
+  // Omitted, null, or empty array are valid even without --steering-dir.
+  require(parse_steered({{"model", kModel}, {"prompt", "hi"}, {"steering", nullptr}}).steering.empty(),
+          "null steering should be empty");
+  require(parse_steered({{"model", kModel}, {"prompt", "hi"}, {"steering", json::array()}}).steering.empty(),
+          "empty steering array should be empty");
+  // Non-empty steering without loaded vectors fails cleanly.
+  rejects(400, "steering", [&] {
+    (void)parse_steered({{"model", kModel}, {"prompt", "hi"},
+                         {"steering", json::array({{{"name", "concise"}, {"scale", 1.0}}})}});
+  });
+  // Multiple vectors, default scale=1.0, and zero-scale pruning.
+  const auto req = parse_steered(
+      {{"model", kModel}, {"prompt", "hi"},
+       {"steering", json::array({{{"name", "concise"}},
+                                 {{"name", "formal"}, {"scale", -0.5}}})}},
+      vectors);
+  require(req.steering.size() == 2 && req.steering[0].name == "concise" &&
+              req.steering[0].scale == 1.0F && req.steering[1].name == "formal" &&
+              req.steering[1].scale == -0.5F,
+          "multi-vector steering parse mismatch");
+  // Zero scale drops the term so it behaves as unsteered.
+  const auto zero_req = parse_steered(
+      {{"model", kModel}, {"prompt", "hi"},
+       {"steering", json::array({{{"name", "concise"}, {"scale", 0.0}}})}},
+      vectors);
+  require(zero_req.steering.empty(), "zero-scale steering term should be omitted");
+  // Unknown vector name, duplicate vector name, and wrong type reject.
+  rejects(400, "steering[0].name", [&] {
+    (void)parse_steered({{"model", kModel}, {"prompt", "hi"},
+                         {"steering", json::array({{{"name", "missing"}, {"scale", 1.0}}})}},
+                        vectors);
+  });
+  rejects(400, "steering[1].name", [&] {
+    (void)parse_steered({{"model", kModel}, {"prompt", "hi"},
+                         {"steering", json::array({{{"name", "concise"}, {"scale", 1.0}},
+                                                   {{"name", "concise"}, {"scale", 2.0}}})}},
+                        vectors);
+  });
+  rejects(400, "steering", [&] {
+    (void)parse_steered({{"model", kModel}, {"prompt", "hi"}, {"steering", "concise"}}, vectors);
+  });
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1179,6 +1227,7 @@ int main(int argc, char** argv) {
     tool_output_cases(tokenizer, compiler);
     stop_seed_cases(tokenizer, compiler);
     schema_cases(tokenizer, compiler);
+    steering_cases(tokenizer, compiler);
     std::cout << "HTTP API parsing, cache controls, serialization, SSE, limits and accounting passed\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << "HTTP API test: " << error.what() << '\n'; return 1; }

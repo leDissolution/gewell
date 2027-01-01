@@ -21,6 +21,7 @@
 #include "models/gemma4/31b/sm120/execution_cache.h"
 #include "models/gemma4/31b/sm120/execution_types.h"
 #include "models/gemma4/31b/sm120/mtp/head.h"
+#include "models/gemma4/31b/sm120/steering_bank.cuh"
 #include "models/gemma4/31b/sm120/vision/prepared_image.h"
 #include "runtime/physical_cache.h"
 
@@ -153,7 +154,8 @@ __global__ void softcap_logits_kernel(BFloat16* logits, std::size_t count) {
 class G32RuntimeBackend final : public runtime::ExecutionBackend {
  public:
   G32RuntimeBackend(artifact::ArtifactFile file, const runtime::BatchLimits& limits,
-                    const std::string& assistant_path, const std::string& vision_path)
+                    const std::string& assistant_path, const std::string& vision_path,
+                    const steering::Library* steering_library = nullptr)
       : file_(std::move(file)),
         layout_(file_.layout()),
         limits_{
@@ -181,6 +183,18 @@ class G32RuntimeBackend final : public runtime::ExecutionBackend {
     if (limits.local_attention_compute == attention::Compute::fp8 ||
         limits.global_attention_compute == attention::Compute::fp8)
       fail("G32 backend", "G32 backend requires BF16 attention compute");
+    if (steering_library && !steering_library->empty()) {
+      const std::uint32_t max_rows = std::max<std::uint32_t>(
+          limits.capacity,
+          limits.capacity * (limits.mtp_depth + 1));
+      steering_bank_ = std::make_unique<sm120::SteeringBank>(
+          *steering_library,
+          static_cast<std::uint32_t>(layout_.layer_count()),
+          max_rows);
+      console::field("steering_vectors", steering_bank_->vector_count());
+      console::field("steering_layer_tensors", steering_bank_->tensor_count());
+      console::field("steering_bytes", steering_bank_->device_bytes());
+    }
     if (mtp_depth_) {
       if (!layout_.supports_mtp())
         fail("G32 MTP", "MTP requires at least one local and one global layer");
@@ -742,6 +756,14 @@ class G32RuntimeBackend final : public runtime::ExecutionBackend {
                              rotated_.as(), max_buf_.as<unsigned>(), max_slot_, max_rows_,
                              codes_.as<signed char>(), scales_.as<float>(), rows, stream_);
 
+    std::vector<const primitives::RowSteering*> layer_steering;
+    if (steering_bank_) {
+      std::vector<const std::vector<steering::Term>*> row_terms;
+      row_terms.reserve(inputs.size());
+      for (const auto& input : inputs) row_terms.push_back(input.steering);
+      layer_steering = steering_bank_->prepare(row_terms, stream_);
+    }
+
     std::vector<primitives::DecodeAttentionInput> attn_inputs(rows > 1 ? rows : 0);
 
     for (std::size_t layer = 0; layer < layout_.layer_count(); ++layer) {
@@ -830,12 +852,13 @@ class G32RuntimeBackend final : public runtime::ExecutionBackend {
       const bool has_next = layer + 1 < layout_.layer_count();
       const auto next_norm_id = has_next ? layout_.weights()[layer + 1].input_norm
                                          : layout_.final_norm_id();
+      const auto* row_steering = layer < layer_steering.size() ? layer_steering[layer] : nullptr;
       post_ffn_residual_scalar_next_prep_5376(
           h0_.as(), norm_ptr(ids.post_feedforward_norm), h2_.as(),
           norm_ptr(ids.layer_scalar), norm_ptr(next_norm_id), h1_.as(), rotated_.as(),
           max_buf_.as<unsigned>(), max_slot_, max_rows_,
           has_next ? codes_.as<signed char>() : nullptr,
-          has_next ? scales_.as<float>() : nullptr, rows, stream_);
+          has_next ? scales_.as<float>() : nullptr, rows, stream_, row_steering);
     }
 
     rotate_h256(h1_.as(), rotated_.as(), static_cast<int>(rows), model::kHiddenSize, stream_);
@@ -950,7 +973,17 @@ class G32RuntimeBackend final : public runtime::ExecutionBackend {
       }
       proposals.push_back(std::move(proposal));
     }
+    mtp_layer_steering_.clear();
+    if (steering_bank_) {
+      std::vector<const std::vector<steering::Term>*> row_terms;
+      for (const auto& input : inputs) {
+        for (std::uint32_t r = 0; r <= input.depth; ++r)
+          row_terms.push_back(input.steering);
+      }
+      mtp_layer_steering_ = steering_bank_->prepare(row_terms, stream_);
+    }
     auto result = batch_mtp_->run(proposals, stream_);
+    mtp_layer_steering_.clear();
     if (head_) {
       previous_probes_.assign(inputs.size(), {});
       for (std::size_t i = 0; i < inputs.size(); ++i) {
@@ -1364,13 +1397,14 @@ class G32RuntimeBackend final : public runtime::ExecutionBackend {
       const bool has_next = layer + 1 < layout_.layer_count();
       const auto next_norm_id = has_next ? layout_.weights()[layer + 1].input_norm
                                          : layout_.final_norm_id();
+      const auto* row_steering = layer < mtp_layer_steering_.size() ? mtp_layer_steering_[layer] : nullptr;
       post_ffn_residual_scalar_next_prep_5376(
           h0_.as(), norm_ptr(ids.post_feedforward_norm), h2_.as(),
           norm_ptr(ids.layer_scalar), norm_ptr(next_norm_id),
           has_next ? h1_.as() : verifier_hidden_.as(), rotated_.as(),
           max_buf_.as<unsigned>(), max_slot_, max_rows_,
           has_next ? codes_.as<signed char>() : nullptr,
-          has_next ? scales_.as<float>() : nullptr, total_rows, stream);
+          has_next ? scales_.as<float>() : nullptr, total_rows, stream, row_steering);
 
       if (capture_layers) {
         std::size_t offset = 0;
@@ -1554,6 +1588,8 @@ class G32RuntimeBackend final : public runtime::ExecutionBackend {
   DeviceBuf verifier_logits_, verifier_hidden_, mtp_attn_scratch_;
   std::unique_ptr<mtp_head::Head> head_;
   DeviceBuf head_probes_;
+  std::unique_ptr<sm120::SteeringBank> steering_bank_;
+  std::vector<const primitives::RowSteering*> mtp_layer_steering_;
   std::vector<runtime::BatchDecodeInput> previous_probes_;
   float head_threshold_{};
   float head_tail_fraction_{};
@@ -1580,8 +1616,10 @@ class G32RuntimeBackend final : public runtime::ExecutionBackend {
 
 std::unique_ptr<runtime::ExecutionBackend> make_runtime_backend(
     artifact::ArtifactFile file, const runtime::BatchLimits& limits,
-    const std::string& assistant_path, const std::string& vision_path) {
-  return std::make_unique<G32RuntimeBackend>(std::move(file), limits, assistant_path, vision_path);
+    const std::string& assistant_path, const std::string& vision_path,
+    const steering::Library* steering_library) {
+  return std::make_unique<G32RuntimeBackend>(
+      std::move(file), limits, assistant_path, vision_path, steering_library);
 }
 
 }  // namespace gewell::gemma4_31b::g32

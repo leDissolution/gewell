@@ -504,7 +504,8 @@ class Executor {
           "save complete-prefix terminal hidden");
   }
 
-  auto run_batch_mtp(const std::vector<BatchMtpInput>& inputs) {
+  auto run_batch_mtp(const std::vector<BatchMtpInput>& inputs,
+                     const std::vector<const primitives::RowSteering*>& layer_steering = {}) {
     std::vector<mtp_cycle::BatchInput> proposals;
     proposals.reserve(inputs.size());
     for (const auto& input : inputs) {
@@ -527,6 +528,7 @@ class Executor {
       proposal.depth_probes = input.depth_probes;
       proposals.push_back(std::move(proposal));
     }
+    batch_mtp_->set_steering(layer_steering);
     return batch_mtp_->run(proposals, stream_.get());
   }
 
@@ -674,7 +676,8 @@ class Executor {
       fail("constrained sampling", mtp_sampling::status_message(error));
   }
 
-  void decode_batch(const std::vector<BatchDecodeInput>& inputs) {
+  void decode_batch(const std::vector<BatchDecodeInput>& inputs,
+                    const std::vector<const primitives::RowSteering*>& layer_steering = {}) {
     const auto rows = static_cast<std::uint32_t>(inputs.size());
     if (!rows || rows > batch_capacity_) fail("batch decode", "invalid row count");
     const auto& plans = plans_for(rows);
@@ -781,8 +784,9 @@ class Executor {
                   stream, gewell::nvfp4::Phase::decode);
       const auto* next_norm = layer + 1 < weights_.layout().layer_count() ? layers_[layer + 1].input_norm
                                            : weights_.pointer(weights_.layout().final_norm_id());
+      const auto* row_steering = layer < layer_steering.size() ? layer_steering[layer] : nullptr;
       primitives::post_feedforward_residual_scalar_next_norm_rows(h0,
-          weight.post_feedforward_norm, h2, weight.layer_scalar, next_norm, h1, rows, stream);
+          weight.post_feedforward_norm, h2, weight.layer_scalar, next_norm, h1, rows, stream, row_steering);
     }
     auto* logits = static_cast<BFloat16*>(batch_logits_->data());
     batch_heads_.at(rows)->run(handle_.get(), h1, weights_.pointer(weights_.layout().lm_head_id()),

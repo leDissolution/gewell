@@ -54,6 +54,7 @@ struct BatchRequest {
   kv_cache::CacheStats control_stats;
   std::uint32_t max_new_tokens{};
   SamplingSettings sampling;
+  std::vector<steering::Term> steering;
   std::uint64_t seed{};
   bool honor_eos{}, capture_logits{}, logprobs{}, reported{};
   std::uint32_t top_logprobs{5};

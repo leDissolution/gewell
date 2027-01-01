@@ -286,6 +286,9 @@ class Target31 final : public BatchTarget {
   }
   std::size_t scratch_bytes() const override { return verifier_.scratch_bytes(); }
   void prepare(std::uint32_t rows) override { verifier_.prepare(rows); }
+  void set_steering(const std::vector<const bf16_primitives::RowSteering*>& layer_steering) override {
+    steering_ = layer_steering;
+  }
   void run_batch(const std::uint32_t* tokens, const std::vector<TargetInput>& inputs, cudaStream_t stream) override {
     std::vector<mtp_target::BatchInput> native;
     for (const auto& i : inputs) {
@@ -294,7 +297,8 @@ class Target31 final : public BatchTarget {
       native.push_back({i.base_position, i.rows, i.caches, i.staging, i.staging_size,
                         i.staging_capacity_rows, i.captures});
     }
-    verifier_.run_batch(tokens, native, stream);
+    verifier_.run_batch(tokens, native, stream, steering_);
+    steering_.clear();
   }
   void commit_batch(const std::vector<TargetCommit>& inputs, cudaStream_t stream) override {
     std::vector<mtp_target::CommitInput> commits;
@@ -314,6 +318,7 @@ class Target31 final : public BatchTarget {
   model::Layout layout_;
   mtp_assistant::Weights assistant_;
   mtp_target::Verifier verifier_;
+  std::vector<const bf16_primitives::RowSteering*> steering_;
 };
 }  // namespace
 

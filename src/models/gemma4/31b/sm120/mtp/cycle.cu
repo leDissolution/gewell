@@ -146,6 +146,10 @@ std::size_t Batch::host_scratch_bytes() const {
   return impl_->constraints.host_bytes() + impl_->host_control.size();
 }
 
+void Batch::set_steering(const std::vector<const bf16_primitives::RowSteering*>& layer_steering) {
+  impl_->target->set_steering(layer_steering);
+}
+
 BatchOutcome Batch::run(const std::vector<BatchInput>& inputs, cudaStream_t stream) {
   auto& s = *impl_;
   const auto& l = s.layout;

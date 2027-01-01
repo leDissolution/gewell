@@ -561,7 +561,8 @@ struct Server::Impl {
     if (settings.embeddings)
       return parse_embedding_request(method, path, body, tokenizer, settings.model, compiler,
                                      *settings.embeddings, settings.max_output_bytes, support, acquire_audio);
-    return parse_request(method, path, body, tokenizer, settings.model, compiler, support);
+    return parse_request(method, path, body, tokenizer, settings.model, compiler, support,
+                         settings.steering_vectors);
   }
 
   void dispatch(Client& client, Request request) {

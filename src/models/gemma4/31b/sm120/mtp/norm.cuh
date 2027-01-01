@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gewell/bf16_primitives.h"
 #include "gewell/models/gemma4/31b/model.h"
 #include <cuda_bf16.h>
 
@@ -57,11 +58,12 @@ __device__ inline void store8(BFloat16* destination, const BFloat16 (&values)[kN
 
 // The verifier uses disjoint h0/h1/h2 slices and read-only model weights.
 // Expose that contract so stores to branch cannot serialize later input loads.
-template <bool Scale>
+template <bool Scale, bool Steered = false>
 __global__ void __launch_bounds__(kNormThreads) residual_norm(
     BFloat16* __restrict__ branch, const BFloat16* __restrict__ post_weight,
     const BFloat16* __restrict__ residual, const BFloat16* __restrict__ scalar,
-    const BFloat16* __restrict__ next_weight, BFloat16* __restrict__ normalized) {
+    const BFloat16* __restrict__ next_weight, BFloat16* __restrict__ normalized,
+    const bf16_primitives::RowSteering* row_steering = nullptr) {
   __shared__ float sums[kNormWarps];
   const std::size_t offset = std::size_t(blockIdx.x) * kHidden + threadIdx.x * kNormValues;
   const unsigned d = threadIdx.x * kNormValues;
@@ -79,6 +81,23 @@ __global__ void __launch_bounds__(kNormThreads) residual_norm(
     if constexpr (Scale) value = __float2bfloat16_rn(__bfloat162float(value) * scale);
     updated[i] = value;
     values[i] = __bfloat162float(value);
+  }
+  if constexpr (Steered) {
+    const auto steering = row_steering[blockIdx.x];
+    if (steering.count) {
+      for (std::uint32_t t = 0; t < steering.count; ++t) {
+        float delta[kNormValues];
+        load8(steering.vectors[t] + d, delta);
+        const float s = steering.scales[t];
+#pragma unroll
+        for (unsigned i = 0; i < kNormValues; ++i) values[i] += s * delta[i];
+      }
+#pragma unroll
+      for (unsigned i = 0; i < kNormValues; ++i) {
+        updated[i] = __float2bfloat16_rn(values[i]);
+        values[i] = __bfloat162float(updated[i]);
+      }
+    }
   }
   store8(branch + offset, updated);
   float next[kNormValues];

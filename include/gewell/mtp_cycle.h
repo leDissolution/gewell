@@ -122,6 +122,7 @@ class BatchTarget {
   virtual std::size_t staging_bytes(std::uint32_t rows) const = 0;
   virtual std::size_t scratch_bytes() const = 0;
   virtual void prepare(std::uint32_t rows) = 0;
+  virtual void set_steering(const std::vector<const bf16_primitives::RowSteering*>&) {}
   virtual void run_batch(const std::uint32_t* tokens,
                         const std::vector<TargetInput>& inputs, cudaStream_t stream) = 0;
   virtual void commit_batch(const std::vector<TargetCommit>& inputs, cudaStream_t stream) = 0;
@@ -189,6 +190,7 @@ class Batch final {
   Batch& operator=(const Batch&) = delete;
   [[nodiscard]] std::size_t scratch_bytes() const;
   [[nodiscard]] std::size_t host_scratch_bytes() const;
+  void set_steering(const std::vector<const bf16_primitives::RowSteering*>& layer_steering);
   BatchOutcome run(const std::vector<BatchInput>& inputs, cudaStream_t stream);
   void commit_batch(const std::vector<BatchCommitInput>& inputs,
                     cudaStream_t stream);

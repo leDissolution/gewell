@@ -2,11 +2,11 @@
 """Quantize a Gemma 4 31B BF16 checkpoint into a self-contained Gewell G32 serving bundle.
 
 Produces `gemma4-31b-g32-v1` (`weights.gwt`, `manifest.json`, `tokenizer.json`)
-compatible with both SM86 (RTX 3090) and SM120 (Blackwell):
-  - All 60 `k_proj`, 50 `v_proj`, and selected `down_proj` layers:
+compatible with both SM80+ (e.g. RTX 3090) and SM120 (Blackwell):
+  - All 60 `k_proj` and 50 `v_proj` layers (plus optional `--w8-down-layers`):
     H256-rotated per-row INT8 (`[-127, 127]`) + FP32 scales.
-  - Remaining linear projections (`q_proj`, `o_proj`, `gate_proj`, `up_proj`,
-    non-W8 `down_proj`) and the untied `lm_head`:
+  - All 60 `q_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj` layers (unless
+    promoted via `--w8-down-layers`) and the untied `lm_head`:
     H256-rotated group-32 symmetric INT4 (`[-7, 7]`) with uint8 group scales
     and FP32 per-row scales (MSE-fitted data-less by default, or Block-256 GPTQ
     when `--harvest-dir` is supplied).
@@ -34,7 +34,7 @@ from tools import manifest_v7
 from tools import pack_g32_artifact as g32
 from tools import safetensors_source as st_src
 
-DEFAULT_W8_DOWN_LAYERS = (1, 2, 4, 8, 9, 13, 14, 16, 18, 59)
+DEFAULT_W8_DOWN_LAYERS: tuple[int, ...] = ()
 
 PROJECTION_ROLES = {
     bf16.Role.Q_PROJ: "q_proj",
@@ -96,9 +96,10 @@ def quantize_w8_row_fp32(w_rot: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
     """Per-row symmetric INT8 [-127, 127] with FP32 scale."""
     x = w_rot.to(torch.float64)
     amax = x.abs().amax(dim=-1)
-    scales = torch.where(amax > 0, amax / 127.0, torch.ones_like(amax))
-    codes = torch.clamp(torch.round(x / scales.unsqueeze(-1)), -127.0, 127.0).to(torch.int8)
-    return codes.cpu().numpy(), scales.to(torch.float32).cpu().numpy().astype("<f4")
+    min_f32 = float(np.nextafter(np.float32(0), np.float32(1)))
+    scales_f32 = torch.where(amax > 0, (amax / 127.0).clamp(min=min_f32), torch.ones_like(amax)).to(torch.float32)
+    codes = torch.clamp(torch.round(x / scales_f32.to(torch.float64).unsqueeze(-1)), -127.0, 127.0).to(torch.int8)
+    return codes.cpu().numpy(), scales_f32.cpu().numpy().astype("<f4")
 
 
 def fit_group_scale_fp16(w_group: torch.Tensor) -> torch.Tensor:
@@ -239,13 +240,23 @@ def _bf16_bytes_to_tensor(raw: bytes, shape: tuple[int, ...], device: torch.devi
     return torch.from_numpy(words).view(torch.bfloat16).to(device=device)
 
 
+def _resolve_source_tensor_name(source: st_src.SourceFiles, spec: bf16.TensorSpec) -> str:
+    if spec.source_name in source.records:
+        return spec.source_name
+    for candidate in (f"model.{spec.name}", spec.name):
+        if candidate in source.records:
+            return candidate
+    return spec.source_name
+
+
 def _read_source_bf16_bytes(source: st_src.SourceFiles, spec: bf16.TensorSpec) -> bytes:
-    weight = source.weight(spec.name, spec.shape)
+    tensor_name = _resolve_source_tensor_name(source, spec)
+    weight = source.weight(tensor_name, spec.shape)
     if weight.dtype not in ("BF16", "F16", "F32"):
-        raise ValueError(f"G32 quantization requires floating-point source weights; {spec.name} is {weight.dtype}")
+        raise ValueError(f"G32 quantization requires floating-point source weights; {tensor_name} is {weight.dtype}")
     with weight.tensor.path.open("rb") as f:
         f.seek(weight.tensor.offset)
-        raw = bf16._read_exact(f, weight.tensor.byte_length, spec.name)
+        raw = bf16._read_exact(f, weight.tensor.byte_length, tensor_name)
     if weight.dtype == "BF16":
         return raw
     dtype = np.float16 if weight.dtype == "F16" else np.float32
@@ -289,7 +300,11 @@ def quantize_g32_serving_directory(
     hess_mmap = None
     if harvest_dir is not None:
         hm = json.loads((harvest_dir / "manifest.json").read_text())
+        if hm.get("complete") is False:
+            raise RuntimeError(f"incomplete harvest directory: {harvest_dir}")
         stream_lookup = {(s["layer"], s["name"]): s for s in hm["streams"]}
+        if not any(s["name"] == "head_in" for s in stream_lookup.values()):
+            raise RuntimeError(f"harvest manifest is missing 'head_in' stream: {harvest_dir / 'manifest.json'}")
         hess_mmap = np.memmap(harvest_dir / "rot_hessian_256.f32", dtype="<f4", mode="r")
 
     physical_count = 833  # 832 text tensors + physical tensor 832 = quantized lm_head
@@ -308,7 +323,7 @@ def quantize_g32_serving_directory(
     cursor = data_offset
     t0 = time.monotonic()
 
-    def write_payload(out_f, chunks: list[bytes]) -> tuple[int, bytes]:
+    def write_payload(out_f, chunks: list[bytes]) -> tuple[int, int, bytes]:
         nonlocal cursor, logical_bytes
         t_digest = hashlib.sha256()
         total = 0
@@ -328,7 +343,7 @@ def quantize_g32_serving_directory(
         logical_bytes += total
         return offset, total, t_digest.digest()
 
-    with artifact_path.open("wb") as out:
+    with artifact_path.open("wb") as out, torch.no_grad():
         out.write(b"\0" * data_offset)
 
         for idx, spec in enumerate(specs):
@@ -355,6 +370,10 @@ def quantize_g32_serving_directory(
                     h_gpu = None
                     if stream_lookup is not None and hess_mmap is not None:
                         sm = stream_lookup[(spec.layer, ROLE_TO_STREAM[role_name])]
+                        if sm["k"] != spec.shape[1]:
+                            raise ValueError(
+                                f"harvest K mismatch for layer {spec.layer} {role_name}: {sm['k']} != {spec.shape[1]}"
+                            )
                         ho, nb = sm["hess_offset"], sm["blocks_256"]
                         h_np = np.array(hess_mmap[ho:ho + nb * 256 * 256]).reshape(nb, 256, 256)
                         h_gpu = torch.from_numpy(h_np).to(device=device, dtype=torch.float32)
@@ -391,6 +410,8 @@ def quantize_g32_serving_directory(
         h_head = None
         if stream_lookup is not None and hess_mmap is not None:
             sm = [s for s in stream_lookup.values() if s["name"] == "head_in"][0]
+            if sm["k"] != k_hidden:
+                raise ValueError(f"harvest K mismatch for head_in: {sm['k']} != {k_hidden}")
             ho, nb = sm["hess_offset"], sm["blocks_256"]
             h_head = torch.from_numpy(
                 np.array(hess_mmap[ho:ho + nb * 256 * 256]).reshape(nb, 256, 256)
@@ -498,7 +519,7 @@ def main() -> None:
     parser.add_argument("--tokenizer", type=Path, default=None, help="Override path to tokenizer.json")
     parser.add_argument("--harvest-dir", type=Path, default=None, help="Optional Block-256 Hessian harvest directory for GPTQ")
     parser.add_argument("--w8-down-layers", type=str, default=",".join(str(i) for i in DEFAULT_W8_DOWN_LAYERS),
-                        help="Comma-separated layer indices to keep down_proj in W8 (empty for none)")
+                        help="Optional comma-separated layer indices to keep down_proj in W8 (default: none)")
     parser.add_argument("--local-k4", action="store_true", help="Quantize local k_proj layers to W4 instead of W8")
     parser.add_argument("--local-v4", action="store_true", help="Quantize local v_proj layers to W4 instead of W8")
     parser.add_argument("--damp", type=float, default=0.01, help="GPTQ Hessian damping factor")

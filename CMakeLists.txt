@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(gewell VERSION 0.3.0 LANGUAGES CXX)
+project(gewell VERSION 0.3.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -91,8 +91,13 @@ target_include_directories(gewell_metrics PUBLIC include)
 target_include_directories(gewell_metrics SYSTEM PUBLIC vendor/nlohmann)
 target_compile_features(gewell_metrics PUBLIC cxx_std_17)
 
+add_library(gewell_steering STATIC src/steering.cc)
+target_include_directories(gewell_steering PUBLIC include)
+target_include_directories(gewell_steering SYSTEM PRIVATE vendor/nlohmann)
+target_compile_features(gewell_steering PUBLIC cxx_std_17)
+
 add_library(gewell_http STATIC src/http_api.cc src/embedding_api.cc src/http_server.cc src/models/gemma4/text/tool_output.cc)
-target_link_libraries(gewell_http PUBLIC gewell_text_codec gewell_json_constraint gewell_console gewell_metrics Threads::Threads)
+target_link_libraries(gewell_http PUBLIC gewell_text_codec gewell_json_constraint gewell_console gewell_metrics gewell_steering Threads::Threads)
 target_compile_features(gewell_http PUBLIC cxx_std_17)
 
 # These libraries and tests configure without a CUDA toolkit.
@@ -130,7 +135,7 @@ add_library(gewell_runtime STATIC src/runtime/cache.cc src/runtime/scheduler.cc 
 target_include_directories(gewell_runtime PUBLIC include)
 target_include_directories(gewell_runtime SYSTEM PUBLIC vendor/nlohmann)
 target_compile_features(gewell_runtime PUBLIC cxx_std_17)
-target_link_libraries(gewell_runtime PUBLIC gewell_cache gewell_json_constraint gewell_metrics gewell_console Threads::Threads PRIVATE OpenSSL::Crypto)
+target_link_libraries(gewell_runtime PUBLIC gewell_cache gewell_json_constraint gewell_metrics gewell_console gewell_steering Threads::Threads PRIVATE OpenSSL::Crypto)
 
 add_library(gewell_gemma4_31b_cache_config STATIC
   src/models/gemma4/31b/sm120/cache_config.cc)
@@ -454,9 +459,9 @@ if(BUILD_TESTING)
   set_tests_properties(gewell_gemma4_26b_kv_test PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
   foreach(suite IN ITEMS fp8_kv fp8_linear nvfp4_linear replay_metrics vision_primitives
       mtp_sampling mtp_assistant mtp_target mtp_attention mtp_norm
-      bf16_primitives weight_qdq cuda_target bos_runner app)
+      bf16_primitives weight_qdq cuda_target bos_runner app steering)
     add_executable(gewell_${suite}_test tests/${suite}_test.cu)
-    if(suite STREQUAL "mtp_sampling")
+    if(suite STREQUAL "mtp_sampling" OR suite STREQUAL "steering")
       gewell_cuda_dual_arch_target(gewell_${suite}_test)
     else()
       gewell_cuda_target(gewell_${suite}_test)
