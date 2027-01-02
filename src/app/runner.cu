@@ -51,7 +51,6 @@
 #include <future>
 #include <functional>
 #include <deque>
-#include <fcntl.h>
 #include <iostream>
 #include <iomanip>
 #include <limits>
@@ -65,11 +64,11 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
 #include <utility>
 #include <vector>
+
+#include "gewell/platform.h"
 
 #include "gewell/runtime/scheduler.h"
 #include "models/gemma4/31b/sm120/runtime_backend.h"
@@ -110,65 +109,65 @@ std::vector<std::uint32_t> read_generation_prompt(
   if (prompt_path.empty() || prompt_path == "-") {
     fail("read generation prompt", "PROMPT.u32 must be a file path");
   }
-  const int descriptor = ::open(prompt_path.c_str(), O_RDONLY | O_CLOEXEC);
+  const int descriptor = platform::open_readonly(prompt_path);
   if (descriptor < 0) {
     fail("open generation prompt",
          prompt_path + ": " + std::strerror(errno));
   }
-  struct stat metadata {};
-  if (::fstat(descriptor, &metadata) != 0) {
+  platform::FileStat metadata {};
+  if (!platform::stat_fd(descriptor, metadata)) {
     const std::string detail = prompt_path + ": " + std::strerror(errno);
-    ::close(descriptor);
+    platform::close_fd(descriptor);
     fail("inspect generation prompt", detail);
   }
   constexpr std::size_t kMaximumBytes =
       static_cast<std::size_t>(primitives::kMaxContextTokenCount) *
       sizeof(std::uint32_t);
-  if (!S_ISREG(metadata.st_mode) || metadata.st_size <= 0 ||
-      static_cast<std::uint64_t>(metadata.st_size) > kMaximumBytes ||
-      metadata.st_size % static_cast<off_t>(sizeof(std::uint32_t)) != 0) {
-    ::close(descriptor);
+  if (!metadata.is_regular || metadata.size <= 0 ||
+      static_cast<std::uint64_t>(metadata.size) > kMaximumBytes ||
+      metadata.size % static_cast<std::int64_t>(sizeof(std::uint32_t)) != 0) {
+    platform::close_fd(descriptor);
     fail("inspect generation prompt",
          "file must contain 1..262144 little-endian uint32 token IDs");
   }
   std::vector<std::uint8_t> encoded(
-      static_cast<std::size_t>(metadata.st_size));
+      static_cast<std::size_t>(metadata.size));
   std::size_t read_bytes = 0;
   while (read_bytes < encoded.size()) {
-    const ssize_t result =
-        ::read(descriptor, encoded.data() + read_bytes,
-               encoded.size() - read_bytes);
+    const std::ptrdiff_t result =
+        platform::read_fd(descriptor, encoded.data() + read_bytes,
+                          encoded.size() - read_bytes);
     if (result < 0 && errno == EINTR) {
       continue;
     }
     if (result < 0) {
       const std::string detail = prompt_path + ": " + std::strerror(errno);
-      ::close(descriptor);
+      platform::close_fd(descriptor);
       fail("read generation prompt", detail);
     }
     if (result == 0) {
-      ::close(descriptor);
+      platform::close_fd(descriptor);
       fail("read generation prompt",
            prompt_path + ": unexpected end of file");
     }
     read_bytes += static_cast<std::size_t>(result);
   }
   std::uint8_t trailing = 0;
-  ssize_t trailing_result = 0;
+  std::ptrdiff_t trailing_result = 0;
   do {
-    trailing_result = ::read(descriptor, &trailing, sizeof(trailing));
+    trailing_result = platform::read_fd(descriptor, &trailing, sizeof(trailing));
   } while (trailing_result < 0 && errno == EINTR);
   if (trailing_result < 0) {
     const std::string detail = prompt_path + ": " + std::strerror(errno);
-    ::close(descriptor);
+    platform::close_fd(descriptor);
     fail("read generation prompt", detail);
   }
   if (trailing_result != 0) {
-    ::close(descriptor);
+    platform::close_fd(descriptor);
     fail("read generation prompt",
          prompt_path + ": file grew while it was being read");
   }
-  if (::close(descriptor) != 0) {
+  if (platform::close_fd(descriptor) != 0) {
     fail("close generation prompt",
          prompt_path + ": " + std::strerror(errno));
   }
@@ -195,61 +194,61 @@ std::vector<std::uint8_t> read_exact_input(const std::string& path,
   if (path.empty() || path == "-") {
     fail(label, "input must be a file path");
   }
-  const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  const int descriptor = platform::open_readonly(path);
   if (descriptor < 0) {
     fail(label, path + ": " + std::strerror(errno));
   }
-  struct stat metadata {};
-  if (::fstat(descriptor, &metadata) != 0) {
+  platform::FileStat metadata {};
+  if (!platform::stat_fd(descriptor, metadata)) {
     const std::string detail = path + ": " + std::strerror(errno);
-    ::close(descriptor);
+    platform::close_fd(descriptor);
     fail(label, detail);
   }
-  if (!S_ISREG(metadata.st_mode) || metadata.st_size < 0 ||
-      static_cast<std::uint64_t>(metadata.st_size) != expected_bytes) {
+  if (!metadata.is_regular || metadata.size < 0 ||
+      static_cast<std::uint64_t>(metadata.size) != expected_bytes) {
     const std::string detail =
-        metadata.st_size < 0 || !S_ISREG(metadata.st_mode)
+        metadata.size < 0 || !metadata.is_regular
             ? "input is not a regular file of the required size"
-            : "got " + std::to_string(metadata.st_size) + " bytes, expected " +
+            : "got " + std::to_string(metadata.size) + " bytes, expected " +
                   std::to_string(expected_bytes);
-    ::close(descriptor);
+    platform::close_fd(descriptor);
     fail(label, path + ": " + detail);
   }
   std::vector<std::uint8_t> bytes(expected_bytes);
   std::size_t read_bytes = 0;
   while (read_bytes < bytes.size()) {
-    const ssize_t result =
-        ::read(descriptor, bytes.data() + read_bytes,
-               bytes.size() - read_bytes);
+    const std::ptrdiff_t result =
+        platform::read_fd(descriptor, bytes.data() + read_bytes,
+                          bytes.size() - read_bytes);
     if (result < 0 && errno == EINTR) {
       continue;
     }
     if (result < 0) {
       const std::string detail = path + ": " + std::strerror(errno);
-      ::close(descriptor);
+      platform::close_fd(descriptor);
       fail(label, detail);
     }
     if (result == 0) {
-      ::close(descriptor);
+      platform::close_fd(descriptor);
       fail(label, path + ": unexpected end of file");
     }
     read_bytes += static_cast<std::size_t>(result);
   }
   std::uint8_t trailing = 0;
-  ssize_t trailing_result = 0;
+  std::ptrdiff_t trailing_result = 0;
   do {
-    trailing_result = ::read(descriptor, &trailing, sizeof(trailing));
+    trailing_result = platform::read_fd(descriptor, &trailing, sizeof(trailing));
   } while (trailing_result < 0 && errno == EINTR);
   if (trailing_result < 0) {
     const std::string detail = path + ": " + std::strerror(errno);
-    ::close(descriptor);
+    platform::close_fd(descriptor);
     fail(label, detail);
   }
   if (trailing_result != 0) {
-    ::close(descriptor);
+    platform::close_fd(descriptor);
     fail(label, path + ": input grew while it was being read");
   }
-  if (::close(descriptor) != 0) {
+  if (platform::close_fd(descriptor) != 0) {
     fail(label, path + ": " + std::strerror(errno));
   }
   return bytes;
@@ -352,22 +351,21 @@ class GenerationLogitsOutput final : public GenerationLogitsSink {
     const std::filesystem::path parent =
         final_path.has_parent_path() ? final_path.parent_path()
                                      : std::filesystem::path(".");
-    const std::filesystem::path temporary_template =
-        parent / ".gewell-logits-XXXXXX";
-    temporary_path_ = temporary_template.string();
-    descriptor_ = ::mkstemp(temporary_path_.data());
+    std::filesystem::path created_path;
+    descriptor_ = platform::create_temp_file(parent, ".gewell-logits-", created_path);
     if (descriptor_ < 0) {
       fail("create generation logits output",
-           temporary_template.string() + ": " + std::strerror(errno));
+           (parent / ".gewell-logits-XXXXXX").string() + ": " + std::strerror(errno));
     }
+    temporary_path_ = created_path.string();
   }
 
   ~GenerationLogitsOutput() {
     if (descriptor_ >= 0) {
-      ::close(descriptor_);
+      platform::close_fd(descriptor_);
     }
     if (!temporary_path_.empty()) {
-      ::unlink(temporary_path_.c_str());
+      platform::unlink_file(temporary_path_);
     }
   }
 
@@ -394,8 +392,8 @@ class GenerationLogitsOutput final : public GenerationLogitsSink {
 
     std::size_t written = 0;
     while (written < row_.size()) {
-      const ssize_t result =
-          ::write(descriptor_, bytes + written, row_.size() - written);
+      const std::ptrdiff_t result =
+          platform::write_fd(descriptor_, bytes + written, row_.size() - written);
       if (result < 0 && errno == EINTR) {
         continue;
       }
@@ -414,15 +412,15 @@ class GenerationLogitsOutput final : public GenerationLogitsSink {
     }
     const int descriptor = descriptor_;
     descriptor_ = -1;
-    if (::close(descriptor) != 0) {
+    if (platform::close_fd(descriptor) != 0) {
       fail("close generation logits output",
            temporary_path_ + ": " + std::strerror(errno));
     }
-    if (::link(temporary_path_.c_str(), path_.c_str()) != 0) {
+    if (!platform::hard_link(temporary_path_, path_)) {
       fail("publish generation logits output",
            path_ + ": " + std::strerror(errno));
     }
-    if (::unlink(temporary_path_.c_str()) == 0) {
+    if (platform::unlink_file(temporary_path_) == 0) {
       temporary_path_.clear();
     }
   }

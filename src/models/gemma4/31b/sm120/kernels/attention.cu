@@ -1017,8 +1017,8 @@ void launch_causal_gqa_attention_cached_m1_fused_global_compact(
   check_cuda(cudaGetLastError(),
              std::string(operation) + " split kernel launch");
 
-  constexpr dim3 kFinalizeGrid{gemma4_31b::kQueryHeadCount,
-                               kGraphAttentionFusedFinalizeTiles};
+  const dim3 kFinalizeGrid{gemma4_31b::kQueryHeadCount,
+                           kGraphAttentionFusedFinalizeTiles};
   constexpr std::uint32_t kDimensionTile =
       gemma4_31b::kGlobalHeadSize / kGraphAttentionFusedFinalizeTiles;
   if (split_count >= kRuntimeGlobalCoarseMinimumSplitCount) {
@@ -1389,7 +1389,7 @@ void causal_gqa_attention_cached_m1_device_position(
   }
 
   constexpr unsigned kHeadBlocks = gemma4_31b::kQueryHeadCount;
-  constexpr dim3 kScoreGrid{kHeadBlocks, kGraphAttentionScoreStripes};
+  const dim3 kScoreGrid{kHeadBlocks, kGraphAttentionScoreStripes};
   const bool global = kind == gemma4_31b::AttentionKind::global;
   if (global) {
     causal_gqa_attention_cached_m1_device_position_score_kernel<
@@ -1424,7 +1424,7 @@ void causal_gqa_attention_cached_m1_device_position(
       "causal_gqa_attention_cached_m1_device_position softmax kernel launch");
 
   if (global) {
-    constexpr dim3 kContextGrid{
+    const dim3 kContextGrid{
         kHeadBlocks,
         gemma4_31b::kGlobalHeadSize / kGraphAttentionContextThreads};
     causal_gqa_attention_cached_m1_device_position_context_kernel<
@@ -1433,7 +1433,7 @@ void causal_gqa_attention_cached_m1_device_position(
         <<<kContextGrid, kGraphAttentionContextThreads, 0, stream>>>(
             value_cache, absolute_position, probabilities, context);
   } else {
-    constexpr dim3 kContextGrid{
+    const dim3 kContextGrid{
         kHeadBlocks,
         gemma4_31b::kLocalHeadSize / kGraphAttentionContextThreads};
     causal_gqa_attention_cached_m1_device_position_context_kernel<
@@ -1482,7 +1482,7 @@ void causal_gqa_attention_cached_m1_device_position_fused(
   }
 
   float* const partial_context = static_cast<float*>(scratch);
-  constexpr dim3 kFinalizeGrid{
+  const dim3 kFinalizeGrid{
       gemma4_31b::kQueryHeadCount,
       kGraphAttentionFusedFinalizeTiles};
   const bool global = kind == gemma4_31b::AttentionKind::global;
@@ -1499,8 +1499,8 @@ void causal_gqa_attention_cached_m1_device_position_fused(
                   kGraphAttentionFusedScratchBytes);
     float* const split_maximum = partial_context + kPartialElements;
     float* const split_denominator = split_maximum + kMetadataElements;
-    constexpr dim3 kSplitGrid{gemma4_31b::kGlobalKvHeadCount,
-                              kSplitCount};
+    const dim3 kSplitGrid{gemma4_31b::kGlobalKvHeadCount,
+                          kSplitCount};
     causal_gqa_attention_cached_m1_device_position_fused_split_kernel<
         gemma4_31b::kGlobalHeadSize, gemma4_31b::kGlobalKvHeadCount,
         kGraphAttentionGlobalCapacity, kSplitCount,
@@ -1533,8 +1533,8 @@ void causal_gqa_attention_cached_m1_device_position_fused(
                   kGraphAttentionFusedScratchBytes);
     float* const split_maximum = partial_context + kPartialElements;
     float* const split_denominator = split_maximum + kMetadataElements;
-    constexpr dim3 kSplitGrid{gemma4_31b::kLocalKvHeadCount,
-                              kSplitCount};
+    const dim3 kSplitGrid{gemma4_31b::kLocalKvHeadCount,
+                          kSplitCount};
     causal_gqa_attention_cached_m1_device_position_fused_split_kernel<
         gemma4_31b::kLocalHeadSize, gemma4_31b::kLocalKvHeadCount,
         kGraphAttentionLocalCapacity, kSplitCount,
@@ -1658,8 +1658,8 @@ void causal_gqa_attention_cached_m1_fused(
   check_cuda(cudaGetLastError(),
              "causal_gqa_attention_cached_m1_fused split kernel launch");
 
-  constexpr dim3 kFinalizeGrid{gemma4_31b::kQueryHeadCount,
-                               kGraphAttentionFusedFinalizeTiles};
+  const dim3 kFinalizeGrid{gemma4_31b::kQueryHeadCount,
+                           kGraphAttentionFusedFinalizeTiles};
   const std::size_t shared_bytes =
       static_cast<std::size_t>(split_count) * sizeof(float);
   if (global) {

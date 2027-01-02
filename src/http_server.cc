@@ -2,13 +2,7 @@
 #include "gewell/chat_codec.h"
 #include "gewell/console.h"
 #include "gewell/metrics.h"
-
-#include <arpa/inet.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/eventfd.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include "gewell/platform.h"
 
 #include <algorithm>
 #include <atomic>
@@ -99,7 +93,7 @@ void log_error(std::string_view request_id, std::string_view method,
 struct Server::Impl {
   struct Client {
     ClientId id{};
-    int socket = -1;
+    platform::SocketHandle socket = platform::kInvalidSocket;
     std::string request_id, response_id;
     std::int64_t created{};
     // Shared fields below are protected by mutex. The HTTP state below them
@@ -149,7 +143,8 @@ struct Server::Impl {
   std::shared_ptr<std::atomic<std::size_t>> media_bytes =
       std::make_shared<std::atomic<std::size_t>>(0);
   std::size_t max_burst;
-  int listener = -1, wake_fd = -1;
+  platform::SocketHandle listener = platform::kInvalidSocket;
+  platform::WakeEvent wake_event;
   std::int64_t started = std::time(nullptr);
   std::string instance = std::to_string(Clock::now().time_since_epoch().count());
   mutable std::mutex mutex;
@@ -191,12 +186,11 @@ struct Server::Impl {
         std::make_shared<const std::string>(nlohmann::json{
             {"instance_id", instance}, {"model_name", settings.model}, {"snapshot_time", nullptr},
             {"checkpoints", nlohmann::json::array()}, {"executions", nlohmann::json::array()}}.dump())});
-    listener = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    listener = platform::create_tcp_listener_socket();
     try {
-      if (listener < 0 || wake_fd < 0) throw std::runtime_error("cannot create HTTP sockets");
-      const int reuse = 1;
-      if (::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)))
+      if (!platform::socket_valid(listener) || !wake_event.open())
+        throw std::runtime_error("cannot create HTTP sockets");
+      if (!platform::configure_listener_reuse(listener))
         throw std::runtime_error("cannot configure HTTP listener");
       sockaddr_in address{};
       address.sin_family = AF_INET;
@@ -217,22 +211,21 @@ struct Server::Impl {
       work_available.notify_all();
       if (io_thread.joinable()) io_thread.join();
       for (auto& worker : worker_threads) worker.join();
-      if (listener >= 0) ::close(listener);
-      if (wake_fd >= 0) ::close(wake_fd);
+      platform::close_socket(listener);
+      listener = platform::kInvalidSocket;
+      wake_event.close();
       throw;
     }
   }
 
   ~Impl() {
     stop();
-    ::close(listener);
-    ::close(wake_fd);
+    platform::close_socket(listener);
+    listener = platform::kInvalidSocket;
+    wake_event.close();
   }
 
-  void wake() const {
-    const std::uint64_t one = 1;
-    (void)::write(wake_fd, &one, sizeof(one));
-  }
+  void wake() const { wake_event.signal(); }
 
   void stop() {
     stopping = true;
@@ -261,9 +254,9 @@ struct Server::Impl {
   }
 
   void disconnect(Client& client, bool delivered = false) {
-    if (client.socket >= 0) {
-      ::close(client.socket);
-      client.socket = -1;
+    if (platform::socket_valid(client.socket)) {
+      platform::close_socket(client.socket);
+      client.socket = platform::kInvalidSocket;
     }
     std::string().swap(client.input);
     std::string().swap(client.wire);
@@ -419,7 +412,7 @@ struct Server::Impl {
     char buffer[4096];
     std::size_t budget = 65536;
     while (budget) {
-      const auto received = ::recv(client.socket, buffer, std::min(sizeof(buffer), budget), MSG_DONTWAIT);
+      const auto received = platform::socket_recv(client.socket, buffer, std::min(sizeof(buffer), budget));
       if (received < 0 && errno == EINTR) continue;
       if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
       if (received <= 0) { disconnect(client); return; }
@@ -691,7 +684,7 @@ struct Server::Impl {
   void write(Client& client) {
     if (client.wire.empty()) return;
     const auto size = std::min<std::size_t>(262144, client.wire.size() - client.sent);
-    const auto sent = ::send(client.socket, client.wire.data() + client.sent, size, MSG_DONTWAIT | MSG_NOSIGNAL);
+    const auto sent = platform::socket_send(client.socket, client.wire.data() + client.sent, size);
     if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
     if (sent <= 0) { disconnect(client); return; }
     client.sent += static_cast<std::size_t>(sent);
@@ -708,10 +701,11 @@ struct Server::Impl {
 
   void accept() {
     for (unsigned count = 0; count < 16; ++count) {
-      const int fd = ::accept4(listener, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-      if (fd < 0 && errno == EINTR) continue;
-      if (fd < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
-      if (fd < 0) throw std::runtime_error("HTTP accept failed");
+      const auto fd = platform::accept_nonblocking(listener);
+      if (!platform::socket_valid(fd) &&
+          (errno == EINTR || errno == ECONNRESET || errno == ECONNABORTED)) continue;
+      if (!platform::socket_valid(fd) && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+      if (!platform::socket_valid(fd)) throw std::runtime_error("HTTP accept failed");
       std::lock_guard lock(mutex);
       const auto id = ++next_id;
       const auto request_id = "req-" + instance + "-" + std::to_string(id);
@@ -720,16 +714,16 @@ struct Server::Impl {
         log_error(request_id, {}, {}, error);
         const auto body = error_json(error).dump();
         const auto reply = headers(503, request_id, false, body.size()) + body;
-        (void)::send(fd, reply.data(), reply.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
-        (void)::shutdown(fd, SHUT_WR);
-        ::close(fd);
+        (void)platform::socket_send(fd, reply.data(), reply.size());
+        platform::shutdown_write(fd);
+        platform::close_socket(fd);
         continue;
       }
       const int one = 1, socket_bytes = 65536;
-      if (::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) ||
-          ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &socket_bytes, sizeof(socket_bytes)) ||
-          ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &socket_bytes, sizeof(socket_bytes))) {
-        ::close(fd);
+      if (!platform::set_socket_int_option(fd, IPPROTO_TCP, TCP_NODELAY, one) ||
+          !platform::set_socket_int_option(fd, SOL_SOCKET, SO_SNDBUF, socket_bytes) ||
+          !platform::set_socket_int_option(fd, SOL_SOCKET, SO_RCVBUF, socket_bytes)) {
+        platform::close_socket(fd);
         continue;
       }
       auto client = std::make_shared<Client>();
@@ -754,24 +748,28 @@ struct Server::Impl {
             else { if (client.alive) active.push_back(it->second); ++it; }
           }
         }
-        std::vector<pollfd> descriptors{{listener, POLLIN, 0}, {wake_fd, POLLIN, 0}};
+        std::vector<pollfd> descriptors{
+            platform::make_pollfd(listener, platform::kPollRead),
+            platform::make_pollfd(wake_event.handle(), platform::kPollRead)};
         for (auto& client : active) {
           process(*client);
-          descriptors.push_back({client->socket, static_cast<short>(POLLIN | POLLRDHUP |
-              (client->wire.empty() ? 0 : POLLOUT)), 0});
+          descriptors.push_back(platform::make_pollfd(
+              client->socket,
+              static_cast<short>(platform::kPollClientRead |
+                                 (client->wire.empty() ? 0 : platform::kPollWrite))));
         }
-        const auto polled = ::poll(descriptors.data(), descriptors.size(), 100);
+        const auto polled = platform::poll_sockets(descriptors.data(), descriptors.size(), 100);
         if (polled < 0 && errno != EINTR) throw std::runtime_error("HTTP poll failed");
-        if (descriptors[1].revents & POLLIN) { std::uint64_t value; (void)::read(wake_fd, &value, sizeof(value)); }
-        if (descriptors[0].revents & POLLIN) accept();
+        if (descriptors[1].revents & platform::kPollRead) wake_event.drain();
+        if (descriptors[0].revents & platform::kPollRead) accept();
         for (std::size_t index = 0; index < active.size(); ++index) {
           auto& client = *active[index];
-          if (client.socket < 0) continue;
+          if (!platform::socket_valid(client.socket)) continue;
           const auto events = descriptors[index + 2].revents;
-          if (events & (POLLERR | POLLNVAL | POLLHUP | POLLRDHUP)) { disconnect(client); continue; }
-          if (events & POLLIN) read(client);
-          if (client.socket >= 0 && (events & POLLOUT)) write(client);
-          if (client.socket < 0) continue;
+          if (events & platform::kPollErrorMask) { disconnect(client); continue; }
+          if (events & platform::kPollRead) read(client);
+          if (platform::socket_valid(client.socket) && (events & platform::kPollWrite)) write(client);
+          if (!platform::socket_valid(client.socket)) continue;
           const auto now = Clock::now();
           const auto timeout = std::chrono::seconds(settings.socket_timeout_seconds);
           if ((!client.request_complete && now - client.last_read >= timeout) ||

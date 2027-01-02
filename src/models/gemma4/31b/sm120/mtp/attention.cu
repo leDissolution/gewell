@@ -1629,29 +1629,31 @@ void run_decode_batch(unsigned heads, const std::vector<BatchInput>& inputs,
     AttentionBatch batch{};
     unsigned count = 0;
     bool paged = false;
-    const auto flush = [&] {
+    const auto flush = [&](auto heads_tag) {
+      constexpr unsigned FlushHeads = decltype(heads_tag)::value;
       if (!count) return;
-      if (paged) launch_single_row_batch<Heads, true, true, false>(batch, count, norm, stream);
-      else launch_single_row_batch<Heads, true, false, false>(batch, count, norm, stream);
+      if (paged) launch_single_row_batch<FlushHeads, true, true, false>(batch, count, norm, stream);
+      else launch_single_row_batch<FlushHeads, true, false, false>(batch, count, norm, stream);
       count = 0;
     };
     // 512 blocks per launch fills the two-CTA/SM global decode kernel; 256
     // left B32 MTP0 near 30% of DRAM bandwidth.
     constexpr unsigned budget = 512;
     for (const auto& input : inputs) {
-      if (count == kBatchTiles || (count && paged != bool(input.cache.page_pool))) flush();
+      if (count == kBatchTiles || (count && paged != bool(input.cache.page_pool)))
+        flush(std::integral_constant<unsigned, Heads>{});
       paged = bool(input.cache.page_pool);
       const AttentionTile tile{input, 0, 1, 0, 1};
       batch.tiles[count] = tile;
       if (!plan_batch(batch, count + 1, global, scratch, bytes, false, Heads, budget)) {
-        flush();
+        flush(std::integral_constant<unsigned, Heads>{});
         batch.tiles[0] = tile;
         if (!plan_batch(batch, 1, global, scratch, bytes, false, Heads, budget))
           throw std::logic_error("Validated decode attention tile does not fit scratch");
       }
       ++count;
     }
-    flush();
+    flush(std::integral_constant<unsigned, Heads>{});
   };
   if (heads == 16) launch(std::integral_constant<unsigned, 16>{});
   else launch(std::integral_constant<unsigned, 32>{});

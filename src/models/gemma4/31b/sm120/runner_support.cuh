@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gewell/platform.h"
 #include "models/gemma4/31b/sm120/weights.cuh"
 #include "models/gemma4/31b/sm120/execution_types.h"
 
@@ -10,29 +11,28 @@
 namespace gewell::gemma4_31b::sm120 {
 inline void write_exclusive(const std::filesystem::path& path, const void* data,
                      std::size_t bytes) {
-  const int descriptor =
-      ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+  const int descriptor = platform::open_create_exclusive(path, 0644);
   if (descriptor < 0) {
     fail("create output file", path.string() + ": " + std::strerror(errno));
   }
   const auto* cursor = static_cast<const std::uint8_t*>(data);
   std::size_t written = 0;
   while (written < bytes) {
-    const ssize_t result = ::write(descriptor, cursor + written, bytes - written);
+    const std::ptrdiff_t result = platform::write_fd(descriptor, cursor + written, bytes - written);
     if (result < 0 && errno == EINTR) {
       continue;
     }
     if (result <= 0) {
       const std::string detail = path.string() + ": " + std::strerror(errno);
-      ::close(descriptor);
-      ::unlink(path.c_str());
+      platform::close_fd(descriptor);
+      platform::unlink_file(path);
       fail("write output file", detail);
     }
     written += static_cast<std::size_t>(result);
   }
-  if (::close(descriptor) != 0) {
+  if (platform::close_fd(descriptor) != 0) {
     const std::string detail = path.string() + ": " + std::strerror(errno);
-    ::unlink(path.c_str());
+    platform::unlink_file(path);
     fail("close output file", detail);
   }
 }

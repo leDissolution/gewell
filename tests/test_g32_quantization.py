@@ -186,3 +186,124 @@ def test_g32_defaults_and_source_name_resolution(tmp_path):
         src = st_src.SourceFiles(shard)
         assert quantize_g32._read_source_bf16_bytes(src, spec) == payload
 
+
+def _write_safetensors(path, tensors: dict[str, tuple[list[int], bytes, str]]) -> None:
+    import json
+    import struct
+
+    header = {}
+    body = bytearray()
+    for name, (shape, raw, dtype) in tensors.items():
+        start = len(body)
+        body.extend(raw)
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [start, len(body)]}
+    header_bytes = json.dumps(header).encode()
+    path.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes + bytes(body))
+
+
+def test_g32_lm_head_resolution_tied_and_untied(tmp_path):
+    pytest.importorskip("torch")
+    import json
+    from tools import bf16_artifact as bf16
+    from tools import quantize_g32
+    from tools import safetensors_source as st_src
+
+    embed_spec = bf16.TensorSpec(
+        physical_id=0,
+        layer=-1,
+        role=bf16.Role.EMBED_TOKENS,
+        name="embed_tokens.weight",
+        source_name="model.language_model.embed_tokens.weight",
+        shape=(2, 4),
+    )
+    embed_bytes = np.array([[0x3F80, 0x4000, 0x4040, 0x4080],
+                            [0x40A0, 0x40C0, 0x40E0, 0x4100]], dtype="<u2").tobytes()
+    head_bytes = np.array([[0xBF80, 0xC000, 0xC040, 0xC080],
+                           [0xC0A0, 0xC0C0, 0xC0E0, 0xC100]], dtype="<u2").tobytes()
+
+    # 1. Standard tied checkpoint (tie_word_embeddings=true, no lm_head.weight).
+    tied_dir = tmp_path / "tied"
+    tied_dir.mkdir()
+    _write_safetensors(
+        tied_dir / "model.safetensors",
+        {"model.language_model.embed_tokens.weight": ([2, 4], embed_bytes, "BF16")},
+    )
+    tied_cfg = tied_dir / "config.json"
+    tied_cfg.write_text(json.dumps({"tie_word_embeddings": True, "text_config": {"tie_word_embeddings": True}}))
+    tied_src = st_src.SourceFiles(tied_dir)
+    name, is_untied = quantize_g32._resolve_lm_head_source_name(tied_src, embed_spec, tied_cfg)
+    assert (name, is_untied) == ("model.language_model.embed_tokens.weight", False)
+    assert quantize_g32._read_tensor_bf16_bytes(tied_src, name, embed_spec.shape) == embed_bytes
+
+    # 2. Untied checkpoint (StyleTune-style: root tie_word_embeddings=false + lm_head.weight).
+    untied_dir = tmp_path / "untied"
+    untied_dir.mkdir()
+    _write_safetensors(
+        untied_dir / "model.safetensors",
+        {
+            "model.language_model.embed_tokens.weight": ([2, 4], embed_bytes, "BF16"),
+            "lm_head.weight": ([2, 4], head_bytes, "BF16"),
+        },
+    )
+    untied_cfg = untied_dir / "config.json"
+    untied_cfg.write_text(json.dumps({"tie_word_embeddings": False, "text_config": {"tie_word_embeddings": True}}))
+    untied_src = st_src.SourceFiles(untied_dir)
+    name, is_untied = quantize_g32._resolve_lm_head_source_name(untied_src, embed_spec, untied_cfg)
+    assert (name, is_untied) == ("lm_head.weight", True)
+    assert quantize_g32._read_tensor_bf16_bytes(untied_src, name, embed_spec.shape) == head_bytes
+
+    # 3. Untied via text_config with prefixed language_model.lm_head.weight.
+    prefixed_dir = tmp_path / "prefixed"
+    prefixed_dir.mkdir()
+    _write_safetensors(
+        prefixed_dir / "model.safetensors",
+        {
+            "model.embed_tokens.weight": ([2, 4], embed_bytes, "BF16"),
+            "language_model.lm_head.weight": ([2, 4], head_bytes, "BF16"),
+        },
+    )
+    prefixed_cfg = prefixed_dir / "config.json"
+    prefixed_cfg.write_text(json.dumps({"text_config": {"tie_word_embeddings": False}}))
+    prefixed_src = st_src.SourceFiles(prefixed_dir)
+    name, is_untied = quantize_g32._resolve_lm_head_source_name(prefixed_src, embed_spec, prefixed_cfg)
+    assert (name, is_untied) == ("language_model.lm_head.weight", True)
+
+    # 4. Separate lm_head.weight present even without config.json.
+    name_no_cfg, is_untied_no_cfg = quantize_g32._resolve_lm_head_source_name(untied_src, embed_spec, None)
+    assert (name_no_cfg, is_untied_no_cfg) == ("lm_head.weight", True)
+
+    # 5. Config declares tie_word_embeddings=false, but lm_head.weight is missing -> fail up front.
+    missing_dir = tmp_path / "missing_head"
+    missing_dir.mkdir()
+    _write_safetensors(
+        missing_dir / "model.safetensors",
+        {"model.language_model.embed_tokens.weight": ([2, 4], embed_bytes, "BF16")},
+    )
+    (missing_dir / "tokenizer.json").write_text("{}")
+    missing_cfg = missing_dir / "config.json"
+    missing_cfg.write_text(json.dumps({"tie_word_embeddings": False}))
+    missing_src = st_src.SourceFiles(missing_dir)
+    with pytest.raises(ValueError, match="tie_word_embeddings=false"):
+        quantize_g32._resolve_lm_head_source_name(missing_src, embed_spec, missing_cfg)
+
+    # End-to-end fail-fast: quantize_g32_serving_directory rejects before creating output_dir.
+    out_dir = tmp_path / "should_not_exist"
+    with pytest.raises(ValueError, match="tie_word_embeddings=false"):
+        quantize_g32.quantize_g32_serving_directory(missing_dir, out_dir, device_name="cpu")
+    assert not out_dir.exists()
+
+    # 6. Ambiguous duplicate lm_head tensors -> fail loudly.
+    ambig_dir = tmp_path / "ambig"
+    ambig_dir.mkdir()
+    _write_safetensors(
+        ambig_dir / "model.safetensors",
+        {
+            "model.language_model.embed_tokens.weight": ([2, 4], embed_bytes, "BF16"),
+            "lm_head.weight": ([2, 4], head_bytes, "BF16"),
+            "model.lm_head.weight": ([2, 4], head_bytes, "BF16"),
+        },
+    )
+    ambig_src = st_src.SourceFiles(ambig_dir)
+    with pytest.raises(ValueError, match="ambiguous source lm_head tensors"):
+        quantize_g32._resolve_lm_head_source_name(ambig_src, embed_spec, None)
+

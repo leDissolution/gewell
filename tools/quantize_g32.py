@@ -240,6 +240,14 @@ def _bf16_bytes_to_tensor(raw: bytes, shape: tuple[int, ...], device: torch.devi
     return torch.from_numpy(words).view(torch.bfloat16).to(device=device)
 
 
+LM_HEAD_CANDIDATES: tuple[str, ...] = (
+    "lm_head.weight",
+    "language_model.lm_head.weight",
+    "model.lm_head.weight",
+    "model.language_model.lm_head.weight",
+)
+
+
 def _resolve_source_tensor_name(source: st_src.SourceFiles, spec: bf16.TensorSpec) -> str:
     if spec.source_name in source.records:
         return spec.source_name
@@ -249,9 +257,54 @@ def _resolve_source_tensor_name(source: st_src.SourceFiles, spec: bf16.TensorSpe
     return spec.source_name
 
 
-def _read_source_bf16_bytes(source: st_src.SourceFiles, spec: bf16.TensorSpec) -> bytes:
-    tensor_name = _resolve_source_tensor_name(source, spec)
-    weight = source.weight(tensor_name, spec.shape)
+def _config_declares_untied_embeddings(config_path: Path | None) -> bool:
+    if config_path is None or not config_path.is_file():
+        return False
+    config = bf16.load_json_object(config_path)
+    scopes = [config]
+    text_config = config.get("text_config")
+    if isinstance(text_config, dict):
+        scopes.append(text_config)
+    for scope in scopes:
+        val = scope.get("tie_word_embeddings")
+        if val is not None and not isinstance(val, bool):
+            raise ValueError(f"invalid tie_word_embeddings value in {config_path}: {val!r}")
+        if val is False:
+            return True
+    return False
+
+
+def _resolve_lm_head_source_name(
+    source: st_src.SourceFiles,
+    embed_spec: bf16.TensorSpec,
+    config_path: Path | None = None,
+) -> tuple[str, bool]:
+    """Resolve the source tensor for physical tensor 832 (lm_head).
+
+    Returns `(tensor_name, is_untied)`. Uses an explicit source `lm_head` tensor
+    when present, fails up front if `config.json` sets `tie_word_embeddings=false`
+    without an `lm_head` tensor, and otherwise derives the head from `embed_tokens`.
+    """
+    found = [name for name in LM_HEAD_CANDIDATES if name in source.records]
+    if len(found) > 1:
+        raise ValueError(f"ambiguous source lm_head tensors: {found}")
+    untied_config = _config_declares_untied_embeddings(config_path)
+    if found:
+        return found[0], True
+    if untied_config:
+        raise ValueError(
+            f"{config_path} sets tie_word_embeddings=false, but no lm_head tensor "
+            f"({', '.join(LM_HEAD_CANDIDATES)}) was found in source safetensors"
+        )
+    return _resolve_source_tensor_name(source, embed_spec), False
+
+
+def _read_tensor_bf16_bytes(
+    source: st_src.SourceFiles,
+    tensor_name: str,
+    shape: tuple[int, ...],
+) -> bytes:
+    weight = source.weight(tensor_name, shape)
     if weight.dtype not in ("BF16", "F16", "F32"):
         raise ValueError(f"G32 quantization requires floating-point source weights; {tensor_name} is {weight.dtype}")
     with weight.tensor.path.open("rb") as f:
@@ -262,6 +315,11 @@ def _read_source_bf16_bytes(source: st_src.SourceFiles, spec: bf16.TensorSpec) -
     dtype = np.float16 if weight.dtype == "F16" else np.float32
     arr = torch.from_numpy(np.frombuffer(raw, dtype=dtype).copy()).to(torch.bfloat16)
     return arr.view(torch.uint16).numpy().tobytes()
+
+
+def _read_source_bf16_bytes(source: st_src.SourceFiles, spec: bf16.TensorSpec) -> bytes:
+    tensor_name = _resolve_source_tensor_name(source, spec)
+    return _read_tensor_bf16_bytes(source, tensor_name, spec.shape)
 
 
 def quantize_g32_serving_directory(
@@ -293,6 +351,20 @@ def quantize_g32_serving_directory(
         raise FileNotFoundError(f"tokenizer.json not found: {tok_src}")
 
     config_path = source.directory / "config.json"
+    lm_head_source_name, lm_head_is_untied = _resolve_lm_head_source_name(
+        source, specs[0], config_path if config_path.is_file() else None
+    )
+    head_weight = source.weight(lm_head_source_name, specs[0].shape)
+    if head_weight.dtype not in ("BF16", "F16", "F32"):
+        raise ValueError(
+            f"G32 quantization requires floating-point source weights; "
+            f"{lm_head_source_name} is {head_weight.dtype}"
+        )
+    if lm_head_is_untied:
+        print(f"lm_head: quantizing untied source tensor '{lm_head_source_name}'", flush=True)
+    else:
+        print(f"lm_head: deriving from tied '{lm_head_source_name}'", flush=True)
+
     config_sha = hashlib.sha256(config_path.read_bytes()).digest() if config_path.is_file() else hashlib.sha256(b"gemma4-31b").digest()
     index_sha = hashlib.sha256(source.index_path.read_bytes()).digest() if source.index_path is not None else hashlib.sha256(b"single-shard").digest()
 
@@ -403,9 +475,10 @@ def quantize_g32_serving_directory(
             if idx % 100 == 0 or idx == len(specs) - 1:
                 print(f"quantized {idx + 1}/{physical_count} ({cursor / (1024 ** 3):.2f} GiB, {time.monotonic() - t0:.1f}s)", flush=True)
 
-        # Physical tensor 832: quantized H256 W4 G32 u8 lm_head derived from embed_tokens.weight.
+        # Physical tensor 832: quantized H256 W4 G32 u8 lm_head (untied source
+        # lm_head.weight when present, otherwise derived from embed_tokens.weight).
         embed_spec = specs[0]
-        embed_raw = _read_source_bf16_bytes(source, embed_spec)
+        head_raw = _read_tensor_bf16_bytes(source, lm_head_source_name, embed_spec.shape)
         n_vocab, k_hidden = embed_spec.shape
         h_head = None
         if stream_lookup is not None and hess_mmap is not None:
@@ -424,7 +497,7 @@ def quantize_g32_serving_directory(
         row_bytes = k_hidden * 2
         for first in range(0, n_vocab, chunk_rows):
             cnt = min(chunk_rows, n_vocab - first)
-            chunk_raw = embed_raw[first * row_bytes:(first + cnt) * row_bytes]
+            chunk_raw = head_raw[first * row_bytes:(first + cnt) * row_bytes]
             w_bf16 = _bf16_bytes_to_tensor(chunk_raw, (cnt, k_hidden), device)
             w_rot = staged_h256_rotate(w_bf16)
             packed, u8_scales, row_scales = quantize_w4_g32_u8(

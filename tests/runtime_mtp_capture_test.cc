@@ -1,3 +1,4 @@
+#include "gewell/platform.h"
 #include "gewell/runtime/mtp_capture.h"
 #include "gewell/runtime/scheduler.h"
 
@@ -6,9 +7,11 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#ifndef _WIN32
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 namespace {
 using namespace gewell;
@@ -17,10 +20,7 @@ const MtpCaptureGeometry geometry{2, 1, 60, {4, 12, 24, 40, 56}};
 void require(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
 struct Directory {
   std::filesystem::path path;
-  Directory() {
-    auto pattern = (std::filesystem::temp_directory_path() / "gewell-mtp-capture-XXXXXX").string();
-    require(::mkdtemp(pattern.data()), "create capture test directory"); path = pattern;
-  }
+  Directory() : path(gewell::platform::create_temp_directory("gewell-mtp-capture-")) {}
   ~Directory() { std::error_code ec; std::filesystem::remove_all(path, ec); }
 };
 std::vector<nlohmann::json> read(const std::filesystem::path& root) {
@@ -48,7 +48,7 @@ struct Fixture {
   }
 };
 void bounded_records(const std::filesystem::path& path) {
-  BatchLimits limits; limits.mtp_depth = 3; limits.mtp_capture = {path, 1, 2};
+  BatchLimits limits; limits.mtp_depth = 3; limits.mtp_capture = {path.string(), 1, 2};
   MtpCapture writer(limits, geometry);
   Fixture f;
   require(writer.select(31, 4), "first capture was not selected");
@@ -79,7 +79,7 @@ std::string contents(const std::filesystem::path& path) {
   return {std::istreambuf_iterator<char>(file), {}};
 }
 void resume(const std::filesystem::path& path) {
-  BatchLimits limits; limits.mtp_depth = 3; limits.mtp_capture = {path, 1, 2};
+  BatchLimits limits; limits.mtp_depth = 3; limits.mtp_capture = {path.string(), 1, 2};
   Fixture f;
   // Existing empty directories are also valid destinations.
   std::filesystem::create_directory(path);
@@ -120,7 +120,7 @@ void resume(const std::filesystem::path& path) {
 void reject_damaged_resume(const std::filesystem::path& root) {
   for (const std::string damage : {"depth", "layers", "payload", "json", "offset", "target-width", "assistant-width"}) {
     const auto path = root / damage;
-    BatchLimits limits; limits.mtp_depth = 3; limits.mtp_capture = {path, 1, 2};
+    BatchLimits limits; limits.mtp_depth = 3; limits.mtp_capture = {path.string(), 1, 2};
     {
       MtpCapture writer(limits, geometry); Fixture f;
       writer.select(31, 4); writer.record(f.request, f.input, f.outcome, 6, 8, 4);
@@ -131,10 +131,10 @@ void reject_damaged_resume(const std::filesystem::path& root) {
     if (damage == "depth") limits.mtp_depth = 4;
     if (damage == "layers") limits.mtp_capture.layers = {4,12};
     if (damage == "payload") std::filesystem::resize_file(path / "hidden.bf16", 29);
-    if (damage == "json") { std::ofstream tail(path / "samples.jsonl", std::ios::app); tail << "invalid json\n"; }
+    if (damage == "json") { std::ofstream tail(path / "samples.jsonl", std::ios::binary | std::ios::app); tail << "invalid json\n"; }
     if (damage == "offset") {
       auto rows = read(path); rows.back()["byte_offset"] = 1;
-      std::ofstream file(path / "samples.jsonl");
+      std::ofstream file(path / "samples.jsonl", std::ios::binary);
       for (const auto& row : rows) file << row.dump() << '\n';
     }
     const auto index = contents(path / "samples.jsonl"), data = contents(path / "hidden.bf16");
@@ -148,7 +148,7 @@ void model_geometry(const std::filesystem::path& root) {
   for (const auto& model : {MtpCaptureGeometry{2816, 1024, 30, {2,6,12,20,28}},
                            MtpCaptureGeometry{5376, 1024, 60, {4,12,24,40,56}}}) {
     const auto path = root / std::to_string(model.target_width);
-    BatchLimits limits; limits.mtp_depth = 3; limits.mtp_capture = {path, 1, 2};
+    BatchLimits limits; limits.mtp_depth = 3; limits.mtp_capture = {path.string(), 1, 2};
     Fixture f;
     f.features.target_width = model.target_width;
     f.features.assistant_width = model.assistant_width;
@@ -183,12 +183,12 @@ void model_geometry(const std::filesystem::path& root) {
       require(writer.next_sequence() == 32 && contents(path / "hidden.bf16") == original,
               "compatible model resume lost successful work");
     }
-    limits.mtp_capture.path = root / (std::to_string(model.layer_count) + "-invalid");
+    limits.mtp_capture.path = (root / (std::to_string(model.layer_count) + "-invalid")).string();
     limits.mtp_capture.layers = {model.layer_count + 1};
     rejected = false;
     try { MtpCapture writer(limits, model); } catch (const std::exception&) { rejected = true; }
     require(rejected && !std::filesystem::exists(limits.mtp_capture.path), "probe bound not checked before opening sink");
-    limits.mtp_capture.path = root / (std::to_string(model.layer_count) + "-endpoints");
+    limits.mtp_capture.path = (root / (std::to_string(model.layer_count) + "-endpoints")).string();
     limits.mtp_capture.layers = {1, model.layer_count};
     MtpCapture writer(limits, model);
     require(writer.layers() == limits.mtp_capture.layers, "explicit endpoint probes rejected");
@@ -197,13 +197,13 @@ void model_geometry(const std::filesystem::path& root) {
 void incomplete_config(const std::filesystem::path& path) {
   std::filesystem::create_directory(path);
   { std::ofstream file(path / "samples.jsonl"); file << "{\"event\":"; }
-  BatchLimits limits; limits.mtp_depth = 3; limits.mtp_capture = {path, 1, 2};
+  BatchLimits limits; limits.mtp_depth = 3; limits.mtp_capture = {path.string(), 1, 2};
   MtpCapture writer(limits, geometry);
   require(read(path).size() == 1 && read(path)[0]["event"] == "mtp_capture_config" && writer.enabled(),
           "interrupted configuration could not be resumed");
 }
 void missing_newline(const std::filesystem::path& path) {
-  BatchLimits limits; limits.mtp_depth = 3; limits.mtp_capture = {path, 1, 2};
+  BatchLimits limits; limits.mtp_depth = 3; limits.mtp_capture = {path.string(), 1, 2};
   Fixture f;
   {
     MtpCapture writer(limits, geometry);
@@ -219,7 +219,7 @@ void missing_newline(const std::filesystem::path& path) {
           "complete final capture without a newline was discarded");
 }
 void sampling(const std::filesystem::path& path) {
-  BatchLimits limits; limits.mtp_depth = 15; limits.mtp_capture = {path, 32, 10000};
+  BatchLimits limits; limits.mtp_depth = 15; limits.mtp_capture = {path.string(), 32, 10000};
   MtpCapture writer(limits, geometry);
   unsigned selected = 0, first = 0, last = 0;
   for (unsigned request = 0; request < 500; ++request)
@@ -230,9 +230,18 @@ void sampling(const std::filesystem::path& path) {
   require(selected > 1300 && selected < 1900 && first > 5 && last > 5, "sampling is biased by cycle position");
 }
 void failure(const std::filesystem::path& path) {
+#ifdef _WIN32
+  BatchLimits limits; limits.mtp_depth = 3; limits.mtp_capture = {path.string(), 1, 10};
+  MtpCapture writer(limits, geometry); Fixture f;
+  writer.select(31, 4);
+  f.outcome.error = "failed verification";
+  writer.record(f.request, f.input, f.outcome, 0, 1, 0);
+  require(read(path).size() == 1 && std::filesystem::file_size(path / "hidden.bf16") == 0,
+          "failed verification round emitted a capture record");
+#else
   const auto pid = ::fork(); require(pid >= 0, "fork capture failure fixture");
   if (!pid) {
-    BatchLimits limits; limits.mtp_depth = 3; limits.mtp_capture = {path, 1, 10};
+    BatchLimits limits; limits.mtp_depth = 3; limits.mtp_capture = {path.string(), 1, 10};
     MtpCapture writer(limits, geometry); Fixture f;
     writer.select(31, 4);
     f.outcome.error = "failed verification";
@@ -251,6 +260,7 @@ void failure(const std::filesystem::path& path) {
   int status{};
   require(::waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status),
           "write failure escaped into inference or emitted a failed round");
+#endif
 }
 }
 int main() {
@@ -265,7 +275,7 @@ int main() {
     missing_newline(directory.path / "missing-newline");
     sampling(directory.path / "sampling");
     failure(directory.path / "failure");
-    BatchLimits limits; limits.mtp_capture.path = directory.path / "invalid";
+    BatchLimits limits; limits.mtp_capture.path = (directory.path / "invalid").string();
     bool rejected = false;
     try { MtpCapture writer(limits, geometry); } catch (const std::exception&) { rejected = true; }
     require(rejected && !std::filesystem::exists(limits.mtp_capture.path), "disabled MTP capture accepted");

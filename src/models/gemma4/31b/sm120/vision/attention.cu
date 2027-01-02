@@ -28,8 +28,9 @@ void run_attention(const BFloat16* query, const BFloat16* key,
   constexpr auto kernel = attention_kernel_batched_impl<Kernel>;
   constexpr int shared_bytes = sizeof(typename Kernel::SharedStorage);
   static const bool configured = [] {
-    if constexpr (shared_bytes > 48 * 1024)
-      check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes),
+    if constexpr (sizeof(typename Kernel::SharedStorage) > 48 * 1024)
+      check(cudaFuncSetAttribute(attention_kernel_batched_impl<Kernel>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(typename Kernel::SharedStorage)),
             "configure vision attention shared memory");
     return true;
   }();

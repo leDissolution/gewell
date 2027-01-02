@@ -54,7 +54,13 @@ class Channel {
   const std::string& error() const { return error_; }
   std::uint64_t written_events() const { return written_events_; }
  private:
-  int input_, output_fd_, input_flags_, output_flags_;
+  int input_, output_fd_;
+#ifdef _WIN32
+  bool output_is_pipe_{};
+  unsigned long output_pipe_mode_{};
+#else
+  int input_flags_{}, output_flags_{};
+#endif
   bool eof_{};
   std::string input_buffer_, error_;
   std::deque<std::string> output_;

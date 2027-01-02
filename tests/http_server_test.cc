@@ -4,6 +4,7 @@
 #include "gewell/chat_codec.h"
 #include "gewell/console.h"
 #include "gewell/metrics.h"
+#include "gewell/platform.h"
 
 #include <algorithm>
 #include <chrono>
@@ -11,7 +12,6 @@
 #include <filesystem>
 #include <iostream>
 #include <map>
-#include <poll.h>
 #include <set>
 #include <thread>
 
@@ -148,8 +148,7 @@ int main(int argc, char** argv) {
     std::cout << "http_test_ready: true\n" << std::flush;
     bool input_open = true, failed = false;
     while (!interrupted && (server.healthy() || failed)) {
-      pollfd control{0, POLLIN, 0};
-      if (input_open && ::poll(&control, 1, 0) > 0 && (control.revents & (POLLIN | POLLHUP))) {
+      if (input_open && gewell::platform::stdin_has_input_or_eof()) {
         std::string command;
         if (!std::getline(std::cin, command)) input_open = false;
         else {

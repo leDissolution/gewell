@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gewell/platform.h"
 #include "json.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -10,9 +11,6 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <sys/file.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 namespace gewell::runtime::mtp_file {
 struct Close { void operator()(std::FILE* file) const { std::fclose(file); } };
@@ -27,7 +25,7 @@ inline File open(const std::string& path, const char* mode = "a+b") {
   if (!file) fail(path, std::strerror(errno));
   // An append writer must own the entire JSON/payload transaction, not merely
   // individual writes. Closing the file releases this process-crash-safe lock.
-  if (::flock(::fileno(file.get()), LOCK_EX | LOCK_NB))
+  if (!platform::try_lock_exclusive(file.get()))
     fail(path, "cannot lock output (another writer may be using it): " + std::string(std::strerror(errno)));
   return file;
 }
@@ -41,7 +39,7 @@ struct Scan {
 // checked the format and, for capture, the indexed binary extent.
 template <class Visit>
 Scan scan(const std::string& path, Visit visit) {
-  std::ifstream input(path);
+  std::ifstream input(path, std::ios::binary);
   if (!input) fail(path, "cannot read index");
   Scan result;
   for (std::string line; std::getline(input, line);) {
@@ -71,14 +69,15 @@ Scan scan(const std::string& path, Visit visit) {
 }
 
 inline std::uint64_t size(std::FILE* file, const std::string& path) {
-  struct stat info{};
-  if (::fstat(::fileno(file), &info)) fail(path, std::strerror(errno));
-  return info.st_size;
+  platform::FileStat info{};
+  if (!platform::stat_fd(platform::file_descriptor(file), info)) fail(path, std::strerror(errno));
+  return static_cast<std::uint64_t>(info.size);
 }
 
 inline void trim(std::FILE* file, const std::string& path, std::uint64_t bytes) {
-  if (size(file, path) != bytes && ::ftruncate(::fileno(file), bytes)) fail(path, std::strerror(errno));
-  if (::fseeko(file, 0, SEEK_END)) fail(path, std::strerror(errno));
+  if (size(file, path) != bytes && !platform::truncate_file(file, static_cast<std::int64_t>(bytes)))
+    fail(path, std::strerror(errno));
+  if (!platform::seek_file_end(file)) fail(path, std::strerror(errno));
 }
 
 inline void resume(std::FILE* file, const std::string& path, const Scan& existing) {

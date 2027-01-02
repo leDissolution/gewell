@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(gewell VERSION 0.3.1 LANGUAGES CXX)
+project(gewell VERSION 0.3.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -83,7 +83,7 @@ target_include_directories(gewell_console SYSTEM PUBLIC vendor/nlohmann)
 target_compile_features(gewell_console PUBLIC cxx_std_17)
 
 add_library(gewell_offline_io STATIC src/app/offline_io.cc)
-target_include_directories(gewell_offline_io PUBLIC src)
+target_include_directories(gewell_offline_io PUBLIC src include)
 target_compile_features(gewell_offline_io PUBLIC cxx_std_17)
 
 add_library(gewell_metrics STATIC src/metrics.cc)
@@ -98,6 +98,9 @@ target_compile_features(gewell_steering PUBLIC cxx_std_17)
 
 add_library(gewell_http STATIC src/http_api.cc src/embedding_api.cc src/http_server.cc src/models/gemma4/text/tool_output.cc)
 target_link_libraries(gewell_http PUBLIC gewell_text_codec gewell_json_constraint gewell_console gewell_metrics gewell_steering Threads::Threads)
+if(WIN32)
+  target_link_libraries(gewell_http PRIVATE ws2_32)
+endif()
 target_compile_features(gewell_http PUBLIC cxx_std_17)
 
 # These libraries and tests configure without a CUDA toolkit.
@@ -156,6 +159,13 @@ if(BUILD_TESTING)
   add_executable(gewell_offline_io_test tests/offline_io_test.cc)
   target_link_libraries(gewell_offline_io_test PRIVATE gewell_offline_io)
   add_test(NAME gewell_offline_io_test COMMAND gewell_offline_io_test)
+  add_executable(gewell_platform_test tests/platform_test.cc)
+  target_include_directories(gewell_platform_test PRIVATE include)
+  target_compile_features(gewell_platform_test PRIVATE cxx_std_17)
+  if(WIN32)
+    target_link_libraries(gewell_platform_test PRIVATE ws2_32)
+  endif()
+  add_test(NAME gewell_platform_test COMMAND gewell_platform_test)
   add_executable(gewell_image_processor_test tests/image_processor_test.cc)
   target_include_directories(gewell_image_processor_test SYSTEM PRIVATE vendor/nlohmann)
   target_link_libraries(gewell_image_processor_test PRIVATE gewell_gemma4_image_processor OpenSSL::Crypto)
@@ -203,7 +213,7 @@ endif()
 enable_language(CUDA)
 find_package(CUDAToolkit REQUIRED)
 find_path(CUDNN_INCLUDE_DIR cudnn.h HINTS ${CUDNN_ROOT} ENV CUDNN_ROOT PATH_SUFFIXES include REQUIRED)
-find_library(CUDNN_LIBRARY NAMES cudnn libcudnn.so.9 HINTS ${CUDNN_ROOT} ENV CUDNN_ROOT PATH_SUFFIXES lib lib64 REQUIRED)
+find_library(CUDNN_LIBRARY NAMES cudnn cudnn64_9 libcudnn.so.9 HINTS ${CUDNN_ROOT} ENV CUDNN_ROOT PATH_SUFFIXES lib lib64 lib/x64 bin REQUIRED)
 file(STRINGS "${CUDNN_INCLUDE_DIR}/cudnn_version.h" CUDNN_MAJOR_DEFINITION REGEX "^#define CUDNN_MAJOR +[0-9]+")
 if(NOT CUDNN_MAJOR_DEFINITION MATCHES "^#define CUDNN_MAJOR +9$")
   message(FATAL_ERROR "EmbeddingGemma 2 audio requires cuDNN 9 headers")
@@ -241,6 +251,9 @@ function(gewell_cuda_target target)
   target_compile_features(${target} PRIVATE cxx_std_17 cuda_std_17)
   target_compile_definitions(${target} PRIVATE GEWELL_CUDA_ARCHITECTURE="120a-real")
   target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+  if(MSVC)
+    target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:__cplusplus>)
+  endif()
   set_target_properties(${target} PROPERTIES
     CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO
     CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES CUDA_EXTENSIONS NO
@@ -252,6 +265,9 @@ function(gewell_cuda_dual_arch_target target)
   target_compile_features(${target} PRIVATE cxx_std_17 cuda_std_17)
   target_compile_definitions(${target} PRIVATE GEWELL_CUDA_ARCHITECTURE="80,86-real,89-real,90,120a-real")
   target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+  if(MSVC)
+    target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:__cplusplus>)
+  endif()
   set_target_properties(${target} PROPERTIES
     CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO
     CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES CUDA_EXTENSIONS NO

@@ -53,8 +53,12 @@ build/gewell verify /path/to/gemma4-31b-g32/weights.gwt
 ```
 
 - **Fine-tunes:** Reusing the base calibration harvest works on fine-tunes that
-  keep the standard 60-layer architecture. For heavier fine-tunes or continued
-  pretraining, consider bumping `--damp` from `0.01` to `0.02–0.05`.
+  keep the standard 60-layer architecture, including untied checkpoints that
+  provide their own `lm_head.weight` (e.g. `tie_word_embeddings: false` /
+  StyleTune), which `quantize_g32.py` automatically detects and quantizes into
+  the separate `lm_head` tensor using the `head_in` calibration stream. For
+  heavier fine-tunes or continued pretraining, consider bumping `--damp` from
+  `0.01` to `0.02–0.05`.
 - **Data-less mode:** Omit `--harvest-dir` to run data-less MSE-fitted
   quantization (lower quality on long-context and multilingual tasks).
 - **Optional overrides:** Pass `--w8-down-layers 1,2,...` to keep selected

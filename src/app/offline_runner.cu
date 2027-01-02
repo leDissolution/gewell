@@ -1,6 +1,7 @@
 #include "gewell/offline_runner.h"
 #include "gewell/app.h"
 #include "gewell/console.h"
+#include "gewell/platform.h"
 #include "gewell/models/gemma4/31b/artifact.h"
 #include "gewell/models/gemma4/text_contract.h"
 #include "gewell/vision_engine.h"
@@ -27,7 +28,6 @@
 #include <sstream>
 #include <thread>
 #include <utility>
-#include <unistd.h>
 
 namespace gewell::app {
 namespace {
@@ -41,22 +41,8 @@ volatile std::sig_atomic_t interrupted = 0;
 void stop_jobs(int) { interrupted = 1; }
 
 struct Signals {
-  struct sigaction interrupt{}, terminate{}, pipe{};
-  Signals() {
-    interrupted = 0;
-    struct sigaction action{};
-    action.sa_handler = stop_jobs;
-    sigemptyset(&action.sa_mask);
-    sigaction(SIGINT, &action, &interrupt);
-    sigaction(SIGTERM, &action, &terminate);
-    action.sa_handler = SIG_IGN;
-    sigaction(SIGPIPE, &action, &pipe);
-  }
-  ~Signals() {
-    sigaction(SIGINT, &interrupt, nullptr);
-    sigaction(SIGTERM, &terminate, nullptr);
-    sigaction(SIGPIPE, &pipe, nullptr);
-  }
+  platform::InterruptSignalGuard guard;
+  Signals() : guard(stop_jobs) { interrupted = 0; }
 };
 
 // Scheduler/backend diagnostics remain console output; job events have a
@@ -286,7 +272,7 @@ int run_jobs(const std::string& artifact_path, std::uint32_t max_batch,
   const auto limits = live_batch_limits(max_batch, settings, 256, selected_model, geometry);
   Signals signals;
   DiagnosticsToStderr diagnostics;
-  offline::Channel channel(STDIN_FILENO, STDOUT_FILENO);
+  offline::Channel channel(platform::kStdinFd, platform::kStdoutFd);
   const int device_sm = sm120::validate_cuda_device();
   std::unique_ptr<sm120::WeightArena> weights;
   std::unique_ptr<ExecutionBackend> backend;

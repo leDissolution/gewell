@@ -1,12 +1,8 @@
 #include "gewell/models/gemma4/31b/artifact.h"
 #include "artifact_detail.h"
+#include "gewell/platform.h"
 
 #include <openssl/evp.h>
-
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -227,46 +223,45 @@ ArtifactFile& ArtifactFile::operator=(ArtifactFile&& other) noexcept {
 
 void ArtifactFile::Reset() noexcept {
   if (mapping_ != nullptr) {
-    ::munmap(const_cast<std::uint8_t*>(mapping_), mapping_bytes_);
+    platform::unmap_readonly(const_cast<std::uint8_t*>(mapping_), mapping_bytes_);
     mapping_ = nullptr;
     mapping_bytes_ = 0;
   }
   if (descriptor_ >= 0) {
-    ::close(descriptor_);
+    platform::close_fd(descriptor_);
     descriptor_ = -1;
   }
 }
 
 ArtifactFile ArtifactFile::Open(const std::string& path) {
-  const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  const int descriptor = platform::open_readonly(path);
   if (descriptor < 0) {
     fail(system_error("cannot open artifact", path));
   }
 
-  struct stat status {};
-  if (::fstat(descriptor, &status) != 0) {
+  platform::FileStat status {};
+  if (!platform::stat_fd(descriptor, status)) {
     const std::string message = system_error("cannot stat artifact", path);
-    ::close(descriptor);
+    platform::close_fd(descriptor);
     fail(message);
   }
-  if (!S_ISREG(status.st_mode)) {
-    ::close(descriptor);
+  if (!status.is_regular) {
+    platform::close_fd(descriptor);
     fail("artifact is not a regular file: " + path);
   }
-  if (status.st_size < static_cast<off_t>(kHeaderBytes) ||
-      static_cast<std::uint64_t>(status.st_size) > std::numeric_limits<std::size_t>::max()) {
+  if (status.size < static_cast<std::int64_t>(kHeaderBytes) ||
+      static_cast<std::uint64_t>(status.size) > std::numeric_limits<std::size_t>::max()) {
     const std::uint64_t actual =
-        status.st_size < 0 ? 0 : static_cast<std::uint64_t>(status.st_size);
-    ::close(descriptor);
+        status.size < 0 ? 0 : static_cast<std::uint64_t>(status.size);
+    platform::close_fd(descriptor);
     fail("artifact file size mismatch: got " + std::to_string(actual) +
          ", outside supported artifact bounds");
   }
-  const std::size_t mapping_bytes = static_cast<std::size_t>(status.st_size);
-  void* mapping =
-      ::mmap(nullptr, mapping_bytes, PROT_READ, MAP_PRIVATE, descriptor, 0);
-  if (mapping == MAP_FAILED) {
+  const std::size_t mapping_bytes = static_cast<std::size_t>(status.size);
+  void* mapping = platform::map_readonly(descriptor, mapping_bytes);
+  if (mapping == nullptr) {
     const std::string message = system_error("cannot mmap artifact", path);
-    ::close(descriptor);
+    platform::close_fd(descriptor);
     fail(message);
   }
 
@@ -547,7 +542,7 @@ const std::uint8_t* ArtifactFile::tensor_data(std::size_t physical_id) const {
 
 Verification ArtifactFile::VerifyFull() const {
   require(mapping_ != nullptr, "artifact is not open");
-  ::madvise(const_cast<std::uint8_t*>(mapping_), mapping_bytes_, MADV_SEQUENTIAL);
+  platform::advise_sequential(const_cast<std::uint8_t*>(mapping_), mapping_bytes_);
 
   EvpSha256 payload_digest;
 

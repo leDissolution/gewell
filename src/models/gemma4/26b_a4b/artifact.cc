@@ -1,9 +1,6 @@
 #include "gewell/models/gemma4/26b_a4b/artifact.h"
+#include "gewell/platform.h"
 #include <openssl/evp.h>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -114,8 +111,8 @@ bool ArtifactFile::is_mixed() const { return std::memcmp(data_, "G4A4MIX1", 8) =
 
 ArtifactFile::~ArtifactFile() { Reset(); }
 void ArtifactFile::Reset() noexcept {
-  if (data_) munmap(const_cast<std::uint8_t*>(data_), size_);
-  if (fd_ >= 0) close(fd_);
+  if (data_) platform::unmap_readonly(const_cast<std::uint8_t*>(data_), size_);
+  if (fd_ >= 0) platform::close_fd(fd_);
   data_ = nullptr;
   fd_ = -1;
   size_ = 0;
@@ -134,14 +131,14 @@ ArtifactFile& ArtifactFile::operator=(ArtifactFile&& other) noexcept {
 }
 ArtifactFile ArtifactFile::Open(const std::string& path) {
   ArtifactFile file;
-  file.fd_ = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  file.fd_ = platform::open_readonly(path);
   require(file.fd_ >= 0, "cannot open 26B artifact");
-  struct stat status{};
-  require(fstat(file.fd_, &status) == 0 && S_ISREG(status.st_mode) &&
-              status.st_size >= static_cast<off_t>(kArtifactDataOffset), "truncated 26B artifact");
-  file.size_ = static_cast<std::size_t>(status.st_size);
-  void* mapping = mmap(nullptr, file.size_, PROT_READ, MAP_PRIVATE, file.fd_, 0);
-  require(mapping != MAP_FAILED, "cannot map 26B artifact");
+  platform::FileStat status{};
+  require(platform::stat_fd(file.fd_, status) && status.is_regular &&
+              status.size >= static_cast<std::int64_t>(kArtifactDataOffset), "truncated 26B artifact");
+  file.size_ = static_cast<std::size_t>(status.size);
+  void* mapping = platform::map_readonly(file.fd_, file.size_);
+  require(mapping != nullptr, "cannot map 26B artifact");
   file.data_ = static_cast<const std::uint8_t*>(mapping);
   file.ValidateMetadata();
   return file;

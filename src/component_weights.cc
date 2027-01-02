@@ -1,9 +1,6 @@
 #include "gewell/component_weights.h"
+#include "gewell/platform.h"
 #include "json.hpp"
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <algorithm>
 #include <set>
 #include <stdexcept>
@@ -26,24 +23,24 @@ const char* safetensors_dtype_name(DType dtype) {
 }
 
 std::string safetensors_format(const std::string& path) {
-  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  const int fd = platform::open_readonly(path);
   require(fd >= 0, "cannot open " + path);
   std::uint8_t len_buf[8]{};
-  const ssize_t n = ::pread(fd, len_buf, 8, 0);
+  const std::ptrdiff_t n = platform::pread_fd(fd, len_buf, 8, 0);
   if (n != 8) {
-    ::close(fd);
+    platform::close_fd(fd);
     require(false, "invalid safetensors file: " + path);
   }
   std::uint64_t header_bytes = 0;
   for (unsigned i = 0; i < 8; ++i) header_bytes |= std::uint64_t(len_buf[i]) << (8 * i);
   if (header_bytes == 0 || header_bytes > kMaxHeaderBytes) {
-    ::close(fd);
+    platform::close_fd(fd);
     require(false, "invalid safetensors header length: " + path);
   }
   std::string header_str(header_bytes, '\0');
-  const ssize_t hn = ::pread(fd, header_str.data(), header_bytes, 8);
-  ::close(fd);
-  require(hn == static_cast<ssize_t>(header_bytes), "truncated safetensors header: " + path);
+  const std::ptrdiff_t hn = platform::pread_fd(fd, header_str.data(), header_bytes, 8);
+  platform::close_fd(fd);
+  require(hn == static_cast<std::ptrdiff_t>(header_bytes), "truncated safetensors header: " + path);
   const auto header = nlohmann::json::parse(header_str);
   if (header.is_object() && header.contains("__metadata__") &&
       header["__metadata__"].is_object() && header["__metadata__"].contains("format") &&
@@ -61,19 +58,19 @@ File::File(const std::string& path, const std::vector<TensorSpec>& specs) {
     logical_bytes += spec.byte_count();
     device_bytes_ += (spec.byte_count() + 4095) / 4096 * 4096;
   }
-  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  const int fd = platform::open_readonly(path);
   require(fd >= 0, "cannot open " + path);
-  struct stat status{};
-  const bool valid = ::fstat(fd, &status) == 0 && S_ISREG(status.st_mode) &&
-      status.st_size >= 8 && std::uint64_t(status.st_size) <= logical_bytes + kMaxHeaderBytes + 8;
+  platform::FileStat status{};
+  const bool valid = platform::stat_fd(fd, status) && status.is_regular &&
+      status.size >= 8 && std::uint64_t(status.size) <= logical_bytes + kMaxHeaderBytes + 8;
   if (!valid) {
-    ::close(fd);
+    platform::close_fd(fd);
     require(false, "invalid safetensors file size/type: " + path);
   }
-  mapping_bytes_ = static_cast<std::size_t>(status.st_size);
-  void* mapped = ::mmap(nullptr, mapping_bytes_, PROT_READ, MAP_PRIVATE, fd, 0);
-  ::close(fd);
-  require(mapped != MAP_FAILED, "cannot map " + path);
+  mapping_bytes_ = static_cast<std::size_t>(status.size);
+  void* mapped = platform::map_readonly(fd, mapping_bytes_);
+  platform::close_fd(fd);
+  require(mapped != nullptr, "cannot map " + path);
   mapping_ = static_cast<const std::uint8_t*>(mapped);
   try {
     std::uint64_t header_bytes = 0;
@@ -129,17 +126,17 @@ File::File(const std::string& path, const std::vector<TensorSpec>& specs) {
     }
     require(cursor == mapping_bytes_ - data_offset, "safetensors payload has trailing bytes");
   } catch (...) {
-    ::munmap(const_cast<std::uint8_t*>(mapping_), mapping_bytes_);
+    platform::unmap_readonly(const_cast<std::uint8_t*>(mapping_), mapping_bytes_);
     mapping_ = nullptr;
     throw;
   }
 }
 
 File::~File() {
-  if (mapping_) ::munmap(const_cast<std::uint8_t*>(mapping_), mapping_bytes_);
+  if (mapping_) platform::unmap_readonly(const_cast<std::uint8_t*>(mapping_), mapping_bytes_);
 }
 
 void File::drop_resident_pages() const {
-  ::madvise(const_cast<std::uint8_t*>(mapping_), mapping_bytes_, MADV_DONTNEED);
+  platform::advise_dontneed(const_cast<std::uint8_t*>(mapping_), mapping_bytes_);
 }
 }  // namespace gewell::component

@@ -272,7 +272,7 @@ void launch_fp8_attention(AttentionBatch batch, unsigned count,
   if constexpr (Global && !Frozen) {
     static const bool configured = [] {
       const auto status = cudaFuncSetAttribute(fp8_partial_attention<QueryHeads, Global, Paged, Frozen>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
+          cudaFuncAttributeMaxDynamicSharedMemorySize, fp8_shared_bytes(Global, Frozen));
       if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
       return true;
     }();

@@ -26,9 +26,7 @@
 #include <utility>
 #include <vector>
 
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "gewell/platform.h"
 
 namespace gewell::vision_runner {
 namespace {
@@ -102,27 +100,24 @@ std::vector<std::uint8_t> read_file(const std::string& path,
 
 void write_exclusive(const std::filesystem::path& path,
                      const std::uint8_t* data, std::size_t bytes) {
-  const int descriptor = ::open(path.c_str(),
-                                O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC |
-                                    O_NOFOLLOW,
-                                0644);
+  const int descriptor = platform::open_create_exclusive(path, 0644, /*nofollow=*/true);
   if (descriptor < 0) {
     fail("vision capture write", path.string() + ": " + std::strerror(errno));
   }
   std::size_t written = 0;
   while (written < bytes) {
-    const ssize_t result = ::write(descriptor, data + written, bytes - written);
+    const std::ptrdiff_t result = platform::write_fd(descriptor, data + written, bytes - written);
     if (result < 0 && errno == EINTR) {
       continue;
     }
     if (result <= 0) {
       const std::string message = path.string() + ": " + std::strerror(errno);
-      ::close(descriptor);
+      platform::close_fd(descriptor);
       fail("vision capture write", message);
     }
     written += static_cast<std::size_t>(result);
   }
-  if (::close(descriptor) != 0) {
+  if (platform::close_fd(descriptor) != 0) {
     fail("vision capture close", path.string() + ": " + std::strerror(errno));
   }
 }

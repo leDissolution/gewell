@@ -1,3 +1,4 @@
+#include "gewell/platform.h"
 #include "gewell/runtime/mtp_stats.h"
 #include "gewell/runtime/scheduler.h"
 
@@ -6,9 +7,11 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#ifndef _WIN32
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 namespace {
 using namespace gewell::runtime;
@@ -17,11 +20,7 @@ void require(bool value, const char* message) {
 }
 struct TempDirectory {
   std::filesystem::path path;
-  TempDirectory() {
-    auto pattern = (std::filesystem::temp_directory_path() / "gewell-mtp-stats-XXXXXX").string();
-    require(::mkdtemp(pattern.data()) != nullptr, "create temporary directory");
-    path = pattern;
-  }
+  TempDirectory() : path(gewell::platform::create_temp_directory("gewell-mtp-stats-")) {}
   ~TempDirectory() { std::error_code error; std::filesystem::remove_all(path, error); }
 };
 std::vector<nlohmann::json> read(const std::filesystem::path& path) {
@@ -43,7 +42,7 @@ BatchRequest request(std::uint64_t sequence = 0) {
 void windows_and_lifecycle(const std::filesystem::path& path) {
   BatchLimits limits;
   limits.capacity = 16; limits.mtp_depth = 15;
-  limits.mtp_stats_path = path; limits.mtp_stats_window = 2;
+  limits.mtp_stats_path = path.string(); limits.mtp_stats_window = 2;
   MtpStats writer(limits);
   auto r = request();
   MtpStatsSample sample;
@@ -110,7 +109,7 @@ std::string contents(const std::filesystem::path& path) {
   return {std::istreambuf_iterator<char>(file), {}};
 }
 void resume(const std::filesystem::path& path) {
-  BatchLimits limits; limits.mtp_stats_path = path; limits.mtp_stats_window = 1;
+  BatchLimits limits; limits.mtp_stats_path = path.string(); limits.mtp_stats_window = 1;
   {
     MtpStats writer(limits);
     writer.finish(request(31), "complete");
@@ -135,14 +134,14 @@ void resume(const std::filesystem::path& path) {
     MtpStats writer(limits);
     require(writer.next_sequence() == 33, "second statistics restart failed");
   }
-  { std::ofstream file(path, std::ios::app); file << "invalid json\n"; }
+  { std::ofstream file(path, std::ios::binary | std::ios::app); file << "invalid json\n"; }
   const auto damaged = contents(path);
   bool rejected = false;
   try { MtpStats writer(limits); } catch (const std::exception&) { rejected = true; }
   require(rejected && contents(path) == damaged, "statistics restart erased a malformed complete record");
 }
 void missing_newline(const std::filesystem::path& path) {
-  BatchLimits limits; limits.mtp_stats_path = path;
+  BatchLimits limits; limits.mtp_stats_path = path.string();
   { MtpStats writer(limits); writer.finish(request(31), "complete"); }
   const auto original = contents(path);
   std::filesystem::resize_file(path, original.size() - 1);
@@ -152,10 +151,11 @@ void missing_newline(const std::filesystem::path& path) {
           "complete final statistics without a newline were discarded");
 }
 void write_failure(const std::filesystem::path& path) {
+#ifndef _WIN32
   const auto pid = ::fork();
   require(pid >= 0, "fork write failure fixture");
   if (!pid) {
-    BatchLimits limits; limits.mtp_stats_path = path; limits.mtp_stats_window = 1;
+    BatchLimits limits; limits.mtp_stats_path = path.string(); limits.mtp_stats_window = 1;
     MtpStats writer(limits);
     struct rlimit maximum{};
     if (::getrlimit(RLIMIT_FSIZE, &maximum) != 0) ::_exit(2);
@@ -174,6 +174,9 @@ void write_failure(const std::filesystem::path& path) {
   int status{};
   require(::waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
           "statistics write failure escaped into inference");
+#else
+  (void)path;
+#endif
 }
 }
 int main() {
@@ -183,11 +186,11 @@ int main() {
     resume(temp.path / "resume.jsonl");
     missing_newline(temp.path / "missing-newline.jsonl");
     write_failure(temp.path / "failure.jsonl");
-    BatchLimits limits; limits.mtp_stats_path = temp.path / "invalid.jsonl"; limits.mtp_stats_window = 0;
+    BatchLimits limits; limits.mtp_stats_path = (temp.path / "invalid.jsonl").string(); limits.mtp_stats_window = 0;
     bool rejected = false;
     try { MtpStats invalid(limits); } catch (const std::runtime_error&) { rejected = true; }
     require(rejected && !std::filesystem::exists(limits.mtp_stats_path), "invalid window created an output file");
-    limits.mtp_stats_window = 64; limits.mtp_stats_path = temp.path / "missing" / "stats.jsonl";
+    limits.mtp_stats_window = 64; limits.mtp_stats_path = (temp.path / "missing" / "stats.jsonl").string();
     rejected = false;
     try { MtpStats invalid(limits); } catch (const std::runtime_error&) { rejected = true; }
     require(rejected, "unwritable statistics path was accepted");

@@ -1,3 +1,4 @@
+#include "gewell/platform.h"
 #include "gewell/runtime/scheduler.h"
 #include "runtime_test_storage.h"
 #include <algorithm>
@@ -620,11 +621,7 @@ void mtp_commit_and_stop_fallback() {
 void windowed_mtp_statistics() {
   struct Directory {
     std::filesystem::path path;
-    Directory() {
-      auto pattern = (std::filesystem::temp_directory_path() / "gewell-scheduler-stats-XXXXXX").string();
-      require(::mkdtemp(pattern.data()) != nullptr, "create statistics test directory");
-      path = pattern;
-    }
+    Directory() : path(gewell::platform::create_temp_directory("gewell-scheduler-stats-")) {}
     ~Directory() { std::error_code error; std::filesystem::remove_all(path, error); }
   } directory;
   const auto path = directory.path / "stats.jsonl";
@@ -636,8 +633,8 @@ void windowed_mtp_statistics() {
     backend->supported.stop_tokens = {8};
     auto configured = limits(3); configured.prefill_budget_tokens = 16;
     if (enabled) {
-      configured.mtp_stats_path = path;
-      configured.mtp_capture = {directory.path / "capture", 1, 100};
+      configured.mtp_stats_path = path.string();
+      configured.mtp_capture = {(directory.path / "capture").string(), 1, 100};
     }
     configured.mtp_stats_window = 2;
     BatchScheduler scheduler(std::move(backend), configured, output.callbacks());
@@ -717,8 +714,8 @@ void windowed_mtp_statistics() {
   for (const auto [stats, capture] : {std::pair{true, true}, {false, true}, {true, true}, {true, false}, {true, true}}) {
     Output output;
     auto configured = limits(3);
-    if (stats) configured.mtp_stats_path = path;
-    if (capture) configured.mtp_capture = {directory.path / "capture", 1, 100};
+    if (stats) configured.mtp_stats_path = path.string();
+    if (capture) configured.mtp_capture = {(directory.path / "capture").string(), 1, 100};
     BatchScheduler scheduler(std::make_unique<TestBackend>(), configured, output.callbacks());
     scheduler.submit(request("long", {4,5}, 14)); run(scheduler);
     require(scheduler.requests[0].accepted_order == next_sequence && scheduler.submitted == 1,
@@ -738,7 +735,7 @@ void windowed_mtp_statistics() {
   {
     Output output;
     auto configured = limits(3);
-    configured.mtp_capture = {directory.path / "capture-cap", 1, 1};
+    configured.mtp_capture = {(directory.path / "capture-cap").string(), 1, 1};
     BatchScheduler scheduler(std::make_unique<TestBackend>(), configured, output.callbacks());
     scheduler.submit(request("capped", {2,3}, 14)); run(scheduler);
     std::ifstream captures(directory.path / "capture-cap" / "samples.jsonl");
@@ -757,7 +754,7 @@ void windowed_mtp_statistics() {
   {
     Output output;
     auto backend = std::make_unique<TestBackend>(); auto* device = backend.get();
-    auto configured = limits(3); configured.mtp_stats_path = interrupted_path;
+    auto configured = limits(3); configured.mtp_stats_path = interrupted_path.string();
     BatchScheduler scheduler(std::move(backend), configured, output.callbacks());
     scheduler.submit(request("interrupted", {2,3}, 14));
     for (int n = 0; device->decode_sizes.empty() && n < 10; ++n) scheduler.step();

@@ -18,14 +18,12 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fcntl.h>
 #include <iostream>
 #include <limits>
+#include "gewell/platform.h"
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -454,26 +452,25 @@ struct CaptureRecord {
 
 void write_exclusive(const std::filesystem::path& path, const void* data,
                      std::size_t bytes) {
-  const int descriptor =
-      ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+  const int descriptor = platform::open_create_exclusive(path, 0644);
   if (descriptor < 0) {
     fail("create capture file", path.string() + ": " + std::strerror(errno));
   }
   const auto* cursor = static_cast<const std::uint8_t*>(data);
   std::size_t written = 0;
   while (written < bytes) {
-    const ssize_t result = ::write(descriptor, cursor + written, bytes - written);
+    const std::ptrdiff_t result = platform::write_fd(descriptor, cursor + written, bytes - written);
     if (result < 0 && errno == EINTR) {
       continue;
     }
     if (result <= 0) {
       const std::string detail = path.string() + ": " + std::strerror(errno);
-      ::close(descriptor);
+      platform::close_fd(descriptor);
       fail("write capture file", detail);
     }
     written += static_cast<std::size_t>(result);
   }
-  if (::close(descriptor) != 0) {
+  if (platform::close_fd(descriptor) != 0) {
     fail("close capture file", path.string() + ": " + std::strerror(errno));
   }
 }

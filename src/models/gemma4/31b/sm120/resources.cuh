@@ -20,6 +20,7 @@
 #include <openssl/evp.h>
 
 
+#include "gewell/platform.h"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -32,15 +33,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <fcntl.h>
 #include <iostream>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 

@@ -12,7 +12,9 @@
 #include <chrono>
 #include <csignal>
 #include <deque>
+#if defined(__GLIBC__)
 #include <malloc.h>
+#endif
 #include <map>
 #include <thread>
 
@@ -84,7 +86,9 @@ int serve_embeddings(int argc, char** argv) {
   const std::string directory = argv[0];
   // Every image-preparation thread would otherwise get its own glibc arena,
   // whose top chunk malloc_trim cannot return.
+#if defined(__GLIBC__)
   mallopt(M_ARENA_MAX, 4);
+#endif
   http::Settings settings;
   settings.model = "google/embeddinggemma-2";
   settings.embeddings.emplace();
@@ -187,7 +191,9 @@ int serve_embeddings(int argc, char** argv) {
     if (pending.empty()) {
       // Image preparation threads leave freed decode/resize buffers in glibc arenas.
       if (!trimmed && delivering.empty() && Clock::now() - last_activity > std::chrono::seconds(1)) {
+#if defined(__GLIBC__)
         malloc_trim(0);
+#endif
         trimmed = true;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(1));

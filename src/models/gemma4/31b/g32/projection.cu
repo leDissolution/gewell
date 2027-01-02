@@ -434,7 +434,11 @@ __global__ void g32_u8_gemm_pipe(const signed char* __restrict__ a,
     }
   }
 
+#if defined(__GNUC__) || defined(__clang__)
   auto load_stage = [&](int s, int k_tile) __attribute__((always_inline)) {
+#else
+  auto load_stage = [&](int s, int k_tile) {
+#endif
     const unsigned a_stage_off = static_cast<unsigned>(s) * STAGE_A_BYTES;
     const unsigned b_stage_off = static_cast<unsigned>(s) * STAGE_B_BYTES;
     const unsigned s_stage_off = static_cast<unsigned>(s) * STAGE_S_BYTES;
